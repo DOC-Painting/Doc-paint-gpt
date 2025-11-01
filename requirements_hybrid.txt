@@ -1,0 +1,108 @@
+# Hybrid Requirements: MetaGPT + OpenManus Integration
+# Based on user analysis of which versions to prioritize
+#
+# Strategy:
+# - Use OpenManus versions for web/research features (beautifulsoup4, gymnasium, websockets, openai)
+# - Use MetaGPT versions for core compatibility (aiohttp, aiofiles, boto3)
+# - Use newer versions where backward compatible (tiktoken, typing-extensions, pyyaml)
+
+# ============================================
+# KEEP OPENMANUS VERSIONS (Web/Research Critical)
+# ============================================
+beautifulsoup4==4.13.5         # OpenManus: Better web scraping
+gymnasium==1.1.1               # OpenManus: Required for BrowserGym research
+openai~=1.66.5                 # OpenManus: Newer API for Ollama/DeepSeek compatibility
+pyyaml==6.0.2                  # OpenManus: Minimal diff from 6.0.1, safer to use newer
+websockets==15.0.1             # OpenManus: Handles backend-to-frontend WebSocket
+tiktoken==0.9.0                # OpenManus: Newer token counting
+typing-extensions==4.15.0      # OpenManus: Better type support
+
+# ============================================
+# KEEP METAGPT VERSIONS (Core Compatibility)
+# ============================================
+aiofiles==23.2.1               # MetaGPT: Core async file operations
+aiohttp==3.8.6                 # MetaGPT: CRITICAL - 3.13.2 has breaking changes
+boto3~=1.34.69                 # MetaGPT: AWS SDK version
+loguru==0.6.0                  # MetaGPT: Logging consistency
+rich==13.6.0                   # MetaGPT: Terminal formatting
+tenacity==8.2.3                # MetaGPT: Retry logic
+tqdm==4.66.2                   # MetaGPT: Progress bars
+typer==0.9.0                   # MetaGPT: CLI framework
+
+# ============================================
+# Core MetaGPT Dependencies
+# ============================================
+pydantic~=2.10.6
+numpy
+datasets~=3.4.1
+pillow>=10.4,<12.0
+
+# ============================================
+# OpenManus Web API
+# ============================================
+fastapi~=0.115.11
+uvicorn~=0.34.0
+sse-starlette>=2.1.3
+python-multipart~=0.0.9
+structlog==25.4.0              # OpenManus: Structured logging
+
+# ============================================
+# OpenManus Research Tools
+# ============================================
+docker~=7.1.0
+playwright~=1.51.0
+browser-use~=0.1.40
+browsergym~=0.13.3
+crawl4ai~=0.6.3
+
+# Search engines
+googlesearch-python~=1.3.0
+baidusearch~=1.0.3
+duckduckgo_search~=7.5.3
+
+# Utilities
+html2text~=2024.2.26
+unidiff~=0.7.5
+aiosqlite~=0.20
+pydantic_core~=2.27.2
+colorama~=0.4.6
+
+# ============================================
+# MCP Protocol
+# ============================================
+mcp~=1.5.0
+httpx>=0.27.0
+tomli>=2.0.0
+
+# ============================================
+# Testing
+# ============================================
+pytest~=8.3.5
+pytest-asyncio~=0.25.3
+
+# ============================================
+# AWS (if using Bedrock)
+# ============================================
+# boto3 already specified above with MetaGPT version
+
+# ============================================
+# Hugging Face
+# ============================================
+huggingface-hub~=0.29.2
+setuptools~=75.8.0
+
+# ============================================
+# IMPORTANT NOTES
+# ============================================
+# 1. aiohttp 3.8.6 is CRITICAL - do not upgrade to 3.13.2 (breaking changes)
+# 2. websockets 15.0.1 used because OpenManus handles WebSocket connections
+# 3. openai 1.66.5 chosen for better Ollama/DeepSeek OpenAI-compatible API
+# 4. beautifulsoup4 4.13.5 for better web scraping in OpenManus
+# 5. gymnasium 1.1.1 required for BrowserGym research suite
+#
+# Installation:
+#   conda activate metagpt
+#   pip install -r requirements_hybrid.txt --force-reinstall
+#
+# This will reinstall ALL packages with the specified versions,
+# resolving conflicts in favor of this hybrid approach.

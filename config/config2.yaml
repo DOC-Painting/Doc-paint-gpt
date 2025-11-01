@@ -1,8 +1,90 @@
 # Full Example: https://github.com/geekan/MetaGPT/blob/main/config/config2.example.yaml
 # Reflected Code: https://github.com/geekan/MetaGPT/blob/main/metagpt/config2.py
 # Config Docs: https://docs.deepwisdom.ai/main/en/guide/get_started/configuration.html
+
+# LLM Configuration - DeepSeek Chat (faster than reasoner)
 llm:
-  api_type: "openai"  # or azure / ollama / groq etc.
-  model: "gpt-4-turbo"  # or gpt-3.5-turbo
-  base_url: "https://api.openai.com/v1"  # or forward url / other llm url
-  api_key: "YOUR_API_KEY"
+  api_type: "openai"  # DeepSeek uses OpenAI-compatible API
+  model: "deepseek-chat"
+  base_url: "https://api.deepseek.com/v1"
+  api_key: "sk-a1911bb9d4304b23ae662068941168c1"
+  timeout: 120  # 2 minute timeout (chat model is fast)
+
+# Secondary LLM - Local Linux-Buster for terminal commands
+terminal_llm:
+  api_type: "ollama"
+  model: "comanderanch/Linux-Buster:latest"
+  base_url: "http://localhost:11434/v1"
+  api_key: "ollama"
+  timeout: 30  # Local model is fast
+
+# Coding LLM - Qwen3-Coder for code generation and review
+code_llm:
+  api_type: "ollama"
+  model: "qwen2.5-coder:latest"
+  base_url: "http://localhost:11434/v1"
+  api_key: "ollama"
+  timeout: 60  # Coding tasks may take longer
+
+# Vision LLM - Qwen3-VL for browser screenshots and visual tasks
+vision_llm:
+  api_type: "ollama"
+  model: "qwen3-vl:4b"
+  base_url: "http://localhost:11434/v1"
+  api_key: "ollama"
+  timeout: 45  # Vision tasks need moderate time
+
+# RAG Embedding - Ollama with nomic-embed-text (768D, faster & efficient)
+embedding:
+  api_type: "ollama"
+  base_url: "http://localhost:11434/v1"
+  api_key: "ollama"  # Ollama doesn't need real API key
+  model: "nomic-embed-text:v1.5"
+  dimensions: 768  # nomic-embed-text produces 768D embeddings
+  embed_batch_size: 100
+
+# Browser Configuration - Playwright with Chromium (auto-detected)
+browser:
+  engine: "playwright"
+  browser_type: "chromium"
+
+# Mermaid diagram generation (uses system Chrome)
+mermaid:
+  engine: "pyppeteer"
+  pyppeteer_path: "/usr/bin/google-chrome"
+
+# Output repair for invalid JSON
+repair_llm_output: true
+
+# Experience Pool - enabled for experience-based learning and knowledge accumulation
+exp_pool:
+  enabled: true  # Enabled to accumulate and reuse experiences
+  enable_read: true  # Read from experience pool for better decisions
+  enable_write: true  # Write new experiences to the pool
+  persist_path: /home/thedoc/metagpt/.chroma_exp_data  # Absolute path for experience pool data
+  retrieval_type: chroma  # Use ChromaDB for vector-based experience retrieval (better than bm25)
+  use_llm_ranker: true  # Use LLM to rerank experiences for better relevance
+  collection_name: experience_pool
+
+# Role Zero - Long-term memory (persistent agent memory enabled)
+role_zero:
+  enable_longterm_memory: true  # Enabled for persistent memory across sessions
+  longterm_memory_persist_path: /home/thedoc/metagpt/.role_memory_data  # Absolute path for role memory storage
+  memory_k: 500  # Short-term memory capacity (increased for better context)
+  similarity_top_k: 10  # Number of long-term memories to retrieve (increased for richer context)
+  use_llm_ranker: true  # Enabled for better retrieval quality with LLM reranking
+
+# Neo4j Graph Database - for advanced memory and knowledge graph storage
+neo4j:
+  uri: "bolt://localhost:7687"  # Neo4j connection URI
+  username: "neo4j"  # Neo4j username
+  password: "BumBleBtuna1011*"  # Neo4j password
+  database: "neo4j"  # Database name (default: neo4j)
+  # Neo4j installation path: /home/thedoc/neo4j-community-5.26.5/
+
+# Redis - for distributed caching and brain memory
+redis:
+  host: "localhost"  # Redis server host
+  port: 6379  # Redis server port (default)
+  password: ""  # Redis password (empty if no auth)
+  db: "0"  # Redis database number (0-15) - must be string

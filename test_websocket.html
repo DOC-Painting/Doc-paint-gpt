@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>WebSocket Test</title>
+</head>
+<body>
+    <h1>WebSocket Connection Test</h1>
+    <div id="status">Connecting...</div>
+    <div id="log"></div>
+
+    <script>
+        const statusDiv = document.getElementById('status');
+        const logDiv = document.getElementById('log');
+        
+        function log(msg) {
+            console.log(msg);
+            logDiv.innerHTML += `<div>${new Date().toISOString()}: ${msg}</div>`;
+        }
+
+        log('Attempting to connect to ws://localhost:8000/api/terminal-ws');
+        
+        const ws = new WebSocket('ws://localhost:8000/api/terminal-ws');
+        
+        ws.onopen = () => {
+            statusDiv.textContent = '✅ CONNECTED';
+            statusDiv.style.color = 'green';
+            log('WebSocket connection opened successfully!');
+        };
+        
+        ws.onerror = (error) => {
+            statusDiv.textContent = '❌ ERROR';
+            statusDiv.style.color = 'red';
+            log('WebSocket error: ' + JSON.stringify(error));
+        };
+        
+        ws.onclose = (event) => {
+            statusDiv.textContent = '🔌 CLOSED';
+            statusDiv.style.color = 'orange';
+            log(`WebSocket closed: code=${event.code}, reason=${event.reason}`);
+        };
+        
+        ws.onmessage = (event) => {
+            log('Received: ' + event.data);
+        };
+    </script>
+</body>
+</html>
