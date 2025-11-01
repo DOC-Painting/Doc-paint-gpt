@@ -1,0 +1,23 @@
+# Additional requirements for OpenManus Web API
+# Web Framework
+fastapi==0.115.0
+uvicorn==0.32.0
+sse-starlette==2.1.3
+python-multipart==0.0.9
+
+# Core Dependencies (used by api_server.py and app modules)
+loguru~=0.7.3          # Logging (used in api_server.py line 26)
+structlog~=25.4.0      # Structured logging (used in app/utils/logger.py)
+docker~=7.1.0          # Docker client (used in api_server.py line 27)
+pydantic~=2.10.6       # Data validation (used throughout app/)
+
+# LLM Dependencies (required by app/llm.py)
+openai~=1.66.3         # OpenAI API client
+tiktoken~=0.9.0        # Token counting
+tenacity~=9.0.0        # Retry logic
+
+# Config Dependencies (required by app/config.py)
+tomli>=2.0.0           # TOML parsing (fallback for Python <3.11)
+
+# MetaGPT Integration Dependencies
+pyyaml~=6.0.2          # YAML config parsing

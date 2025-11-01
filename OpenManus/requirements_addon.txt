@@ -1,0 +1,70 @@
+# OpenManus Add-on Requirements
+# Install ONLY OpenManus-specific packages that MetaGPT doesn't have
+# This assumes MetaGPT environment is already set up with its dependencies
+#
+# Usage:
+#   conda activate metagpt
+#   pip install -r requirements_addon.txt
+#
+# This will NOT touch MetaGPT's existing packages like:
+#   - beautifulsoup4, aiohttp, loguru, openai, tiktoken, etc.
+
+# ============================================
+# Web API Framework (if not in MetaGPT)
+# ============================================
+fastapi>=0.115.0           # Web framework for API server
+uvicorn>=0.32.0            # ASGI server
+sse-starlette>=2.1.3       # Server-Sent Events
+python-multipart>=0.0.9    # File upload support
+
+# ============================================
+# Docker Integration
+# ============================================
+docker~=7.1.0              # Docker Python client (for container management)
+
+# ============================================
+# Browser Automation (OpenManus Research)
+# ============================================
+playwright~=1.51.0         # Browser automation
+browser-use~=0.1.40        # AI browser control research framework
+crawl4ai~=0.6.3            # AI-powered web crawler
+
+# ============================================
+# BrowserGym Research Suite
+# ============================================
+browsergym~=0.13.3         # Browser-based RL environment research
+# This installs: browsergym-core, browsergym-miniwob, browsergym-webarena,
+#                browsergym-visualwebarena, browsergym-assistantbench, etc.
+
+# ============================================
+# Search Engines (OpenManus Tools)
+# ============================================
+googlesearch-python~=1.3.0 # Google search API
+baidusearch~=1.0.3         # Baidu search
+duckduckgo_search~=7.5.3   # DuckDuckGo search
+
+# ============================================
+# MCP Protocol (Model Context Protocol)
+# ============================================
+mcp~=1.5.0                 # Model Context Protocol
+httpx>=0.27.0              # HTTP client (if not in MetaGPT)
+
+# ============================================
+# Additional Utilities
+# ============================================
+html2text~=2024.2.26       # HTML to markdown conversion
+unidiff~=0.7.5             # Diff parsing
+pillow>=10.4,<12.0         # Image processing (if not in MetaGPT)
+
+# ============================================
+# NOTES
+# ============================================
+# 1. This file does NOT include pydantic, openai, loguru, tiktoken, etc.
+#    because MetaGPT already provides them
+# 
+# 2. If there are dependency conflicts, pip will warn but use MetaGPT's versions
+#
+# 3. Some packages (browser-use, crawl4ai) may pull in langchain dependencies
+#    which might conflict - install and test incrementally if issues occur
+#
+# 4. For pure research use of OpenManus without MetaGPT, use requirements.txt instead

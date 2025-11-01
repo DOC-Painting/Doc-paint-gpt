@@ -1,0 +1,54 @@
+# Browser Automation Docker Image
+# Based on Playwright with VNC, Rango extension, and browser-use
+# Optimized for AI agent browser automation with visual feedback
+
+FROM mcr.microsoft.com/playwright:v1.56.1-noble
+
+# Set environment variables
+ENV DISPLAY=:99
+ENV VIEWPORT_WIDTH=1280
+ENV VIEWPORT_HEIGHT=720
+ENV VNC_PORT=5900
+ENV WEBSOCKET_VNC_PORT=6080
+ENV DEVTOOLS_PORT=9222
+
+# Install VNC server and dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    x11vnc \
+    xvfb \
+    websockify \
+    wget \
+    unzip \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Note: Playwright base image already has Chromium installed!
+# Note: browser-use is NOT needed here - it runs in the backend
+# This container just provides the browser and exposes CDP via port 9222
+
+# Create workspace directory
+RUN mkdir -p /workspace/extensions /workspace/screenshots
+
+# TODO: Install Rango extension manually after browser is running
+# Rango provides numbered element overlays for easier clicking
+# Can be installed from Chrome Web Store or loaded manually
+
+# Create startup script
+COPY start_browser.sh /workspace/
+RUN chmod +x /workspace/start_browser.sh
+
+# Set working directory
+WORKDIR /workspace
+
+# Expose ports
+# 5900: VNC server (raw VNC protocol)
+# 6080: WebSocket VNC (for browser clients)
+# 9222: Chrome DevTools Protocol
+EXPOSE ${VNC_PORT} ${WEBSOCKET_VNC_PORT} ${DEVTOOLS_PORT}
+
+# Health check to ensure VNC is running
+HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
+    CMD curl -f http://localhost:${WEBSOCKET_VNC_PORT} || exit 1
+
+# Start VNC server and keep container running
+CMD ["/workspace/start_browser.sh"]
