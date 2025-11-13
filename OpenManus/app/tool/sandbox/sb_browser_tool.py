@@ -4,6 +4,8 @@ import json
 import asyncio
 from typing import Optional
 
+from app.telemetry.trace import HEADER_NAME as TRACE_HEADER_NAME, get_current_trace_id
+
 from PIL import Image
 from pydantic import Field
 from browser_use import Browser, BrowserConfig
@@ -205,26 +207,38 @@ class SandboxBrowserTool(SandboxToolsBase):
             return False, f"Validation error: {str(e)}"
 
     async def _execute_browser_action(
-        self, endpoint: str, params: dict = None, method: str = "POST"
+        self,
+        endpoint: str,
+        params: dict = None,
+        method: str = "POST",
+        trace_id: Optional[str] = None,
     ) -> ToolResult:
         """Execute a browser automation action through the sandbox API."""
         try:
             await self._ensure_sandbox()
             url = f"http://localhost:8003/api/automation/{endpoint}"
+
+            # Resolve trace id from parameter or current context (non-breaking).
+            effective_trace_id = trace_id or get_current_trace_id()
+
+            # Base curl with JSON header; append trace header when available.
+            base_headers = ["-H 'Content-Type: application/json'"]
+            if effective_trace_id:
+                base_headers.append(f"-H '{TRACE_HEADER_NAME}: {effective_trace_id}'")
+            header_str = " ".join(base_headers)
+
             if method == "GET" and params:
                 query_params = "&".join([f"{k}={v}" for k, v in params.items()])
                 url = f"{url}?{query_params}"
-                curl_cmd = (
-                    f"curl -s -X {method} '{url}' -H 'Content-Type: application/json'"
-                )
+                curl_cmd = f"curl -s -X {method} '{url}' {header_str}"
             else:
-                curl_cmd = (
-                    f"curl -s -X {method} '{url}' -H 'Content-Type: application/json'"
-                )
+                curl_cmd = f"curl -s -X {method} '{url}' {header_str}"
                 if params:
                     json_data = json.dumps(params)
                     curl_cmd += f" -d '{json_data}'"
-            logger.debug(f"Executing curl command: {curl_cmd}")
+
+            log_extra = {"trace_id": effective_trace_id} if effective_trace_id else {}
+            logger.debug(f"Executing curl command: {curl_cmd}", extra=log_extra)
             response = self.sandbox.process.exec(curl_cmd, timeout=30)
             if response.exit_code == 0:
                 try:
@@ -322,6 +336,7 @@ class SandboxBrowserTool(SandboxToolsBase):
         y: Optional[int] = None,
         element_source: Optional[str] = None,
         element_target: Optional[str] = None,
+        trace_id: Optional[str] = None,
         **kwargs,
     ) -> ToolResult:
         """
@@ -344,57 +359,101 @@ class SandboxBrowserTool(SandboxToolsBase):
         """
         # async with self.lock:
         try:
+            # Resolve trace id once for this execution (non-breaking).
+            effective_trace_id = trace_id or get_current_trace_id()
+            log_extra = {"trace_id": effective_trace_id} if effective_trace_id else {}
+
             # Navigation actions
             if action == "navigate_to":
                 if not url:
                     return self.fail_response("URL is required for navigation")
-                return await self._execute_browser_action("navigate_to", {"url": url})
+                logger.info("sandbox_browser.navigate_to", extra=log_extra)
+                return await self._execute_browser_action(
+                    "navigate_to",
+                    {"url": url},
+                    trace_id=effective_trace_id,
+                )
             elif action == "go_back":
-                return await self._execute_browser_action("go_back", {})
+                logger.info("sandbox_browser.go_back", extra=log_extra)
+                return await self._execute_browser_action(
+                    "go_back",
+                    {},
+                    trace_id=effective_trace_id,
+                )
                 # Interaction actions
             elif action == "click_element":
                 if index is None:
                     return self.fail_response("Index is required for click_element")
+                logger.info("sandbox_browser.click_element", extra=log_extra)
                 return await self._execute_browser_action(
-                    "click_element", {"index": index}
+                    "click_element",
+                    {"index": index},
+                    trace_id=effective_trace_id,
                 )
             elif action == "input_text":
                 if index is None or not text:
                     return self.fail_response(
                         "Index and text are required for input_text"
                     )
+                logger.info("sandbox_browser.input_text", extra=log_extra)
                 return await self._execute_browser_action(
-                    "input_text", {"index": index, "text": text}
+                    "input_text",
+                    {"index": index, "text": text},
+                    trace_id=effective_trace_id,
                 )
             elif action == "send_keys":
                 if not keys:
                     return self.fail_response("Keys are required for send_keys")
-                return await self._execute_browser_action("send_keys", {"keys": keys})
+                logger.info("sandbox_browser.send_keys", extra=log_extra)
+                return await self._execute_browser_action(
+                    "send_keys",
+                    {"keys": keys},
+                    trace_id=effective_trace_id,
+                )
                 # Tab management
             elif action == "switch_tab":
                 if page_id is None:
                     return self.fail_response("Page ID is required for switch_tab")
+                logger.info("sandbox_browser.switch_tab", extra=log_extra)
                 return await self._execute_browser_action(
-                    "switch_tab", {"page_id": page_id}
+                    "switch_tab",
+                    {"page_id": page_id},
+                    trace_id=effective_trace_id,
                 )
             elif action == "close_tab":
                 if page_id is None:
                     return self.fail_response("Page ID is required for close_tab")
+                logger.info("sandbox_browser.close_tab", extra=log_extra)
                 return await self._execute_browser_action(
-                    "close_tab", {"page_id": page_id}
+                    "close_tab",
+                    {"page_id": page_id},
+                    trace_id=effective_trace_id,
                 )
                 # Scrolling actions
             elif action == "scroll_down":
                 params = {"amount": amount} if amount is not None else {}
-                return await self._execute_browser_action("scroll_down", params)
+                logger.info("sandbox_browser.scroll_down", extra=log_extra)
+                return await self._execute_browser_action(
+                    "scroll_down",
+                    params,
+                    trace_id=effective_trace_id,
+                )
             elif action == "scroll_up":
                 params = {"amount": amount} if amount is not None else {}
-                return await self._execute_browser_action("scroll_up", params)
+                logger.info("sandbox_browser.scroll_up", extra=log_extra)
+                return await self._execute_browser_action(
+                    "scroll_up",
+                    params,
+                    trace_id=effective_trace_id,
+                )
             elif action == "scroll_to_text":
                 if not text:
                     return self.fail_response("Text is required for scroll_to_text")
+                logger.info("sandbox_browser.scroll_to_text", extra=log_extra)
                 return await self._execute_browser_action(
-                    "scroll_to_text", {"text": text}
+                    "scroll_to_text",
+                    {"text": text},
+                    trace_id=effective_trace_id,
                 )
             # Dropdown actions
             elif action == "get_dropdown_options":
@@ -402,16 +461,22 @@ class SandboxBrowserTool(SandboxToolsBase):
                     return self.fail_response(
                         "Index is required for get_dropdown_options"
                     )
+                logger.info("sandbox_browser.get_dropdown_options", extra=log_extra)
                 return await self._execute_browser_action(
-                    "get_dropdown_options", {"index": index}
+                    "get_dropdown_options",
+                    {"index": index},
+                    trace_id=effective_trace_id,
                 )
             elif action == "select_dropdown_option":
                 if index is None or not text:
                     return self.fail_response(
                         "Index and text are required for select_dropdown_option"
                     )
+                logger.info("sandbox_browser.select_dropdown_option", extra=log_extra)
                 return await self._execute_browser_action(
-                    "select_dropdown_option", {"index": index, "text": text}
+                    "select_dropdown_option",
+                    {"index": index, "text": text},
+                    trace_id=effective_trace_id,
                 )
                 # Coordinate-based actions
             elif action == "click_coordinates":
@@ -419,26 +484,34 @@ class SandboxBrowserTool(SandboxToolsBase):
                     return self.fail_response(
                         "X and Y coordinates are required for click_coordinates"
                     )
+                logger.info("sandbox_browser.click_coordinates", extra=log_extra)
                 return await self._execute_browser_action(
-                    "click_coordinates", {"x": x, "y": y}
+                    "click_coordinates",
+                    {"x": x, "y": y},
+                    trace_id=effective_trace_id,
                 )
             elif action == "drag_drop":
                 if not element_source or not element_target:
                     return self.fail_response(
                         "Source and target elements are required for drag_drop"
                     )
+                logger.info("sandbox_browser.drag_drop", extra=log_extra)
                 return await self._execute_browser_action(
                     "drag_drop",
                     {
                         "element_source": element_source,
                         "element_target": element_target,
                     },
+                    trace_id=effective_trace_id,
                 )
             # Utility actions
             elif action == "wait":
                 seconds_to_wait = seconds if seconds is not None else 3
+                logger.info("sandbox_browser.wait", extra=log_extra)
                 return await self._execute_browser_action(
-                    "wait", {"seconds": seconds_to_wait}
+                    "wait",
+                    {"seconds": seconds_to_wait},
+                    trace_id=effective_trace_id,
                 )
             else:
                 return self.fail_response(f"Unknown action: {action}")

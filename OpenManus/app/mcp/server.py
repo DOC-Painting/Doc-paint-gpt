@@ -1,4 +1,5 @@
 import logging
+import os
 import sys
 
 
@@ -16,7 +17,10 @@ from mcp.server.fastmcp import FastMCP
 from app.logger import logger
 from app.tool.base import BaseTool
 from app.tool.bash import Bash
-from app.tool.browser_use_tool import BrowserUseTool
+try:
+    from app.tool.browser_use_tool import BrowserUseTool
+except ModuleNotFoundError:
+    BrowserUseTool = None
 from app.tool.str_replace_editor import StrReplaceEditor
 from app.tool.terminate import Terminate
 
@@ -30,7 +34,12 @@ class MCPServer:
 
         # Initialize standard tools
         self.tools["bash"] = Bash()
-        self.tools["browser"] = BrowserUseTool()
+        if BrowserUseTool is not None:
+            self.tools["browser"] = BrowserUseTool()
+        else:
+            logger.warning(
+                "BrowserUseTool unavailable; MCP server will start without browser tool."
+            )
         self.tools["editor"] = StrReplaceEditor()
         self.tools["terminate"] = Terminate()
 
@@ -147,7 +156,7 @@ class MCPServer:
         for tool in self.tools.values():
             self.register_tool(tool)
 
-    def run(self, transport: str = "stdio") -> None:
+    def run(self, transport: str = "stdio", host: str = "127.0.0.1", port: int = 8000) -> None:
         """Run the MCP server."""
         # Register all tools
         self.register_all_tools()
@@ -156,7 +165,15 @@ class MCPServer:
         atexit.register(lambda: asyncio.run(self.cleanup()))
 
         # Start server (with same logging as original)
-        logger.info(f"Starting OpenManus server ({transport} mode)")
+        logger.info(
+            f"Starting OpenManus server ({transport} mode)"
+            + (f" on port {port}" if transport == "sse" else "")
+        )
+
+        if transport == "sse":
+            os.environ.setdefault("FASTMCP_HOST", host)
+            os.environ.setdefault("FASTMCP_PORT", str(port))
+
         self.server.run(transport=transport)
 
 
@@ -165,9 +182,20 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="OpenManus MCP Server")
     parser.add_argument(
         "--transport",
-        choices=["stdio"],
+        choices=["stdio", "sse"],
         default="stdio",
-        help="Communication method: stdio or http (default: stdio)",
+        help="Communication method: stdio or sse (default: stdio)",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Host to bind when using SSE transport (default: 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Port to bind when using SSE transport (default: 8000)",
     )
     return parser.parse_args()
 
@@ -177,4 +205,4 @@ if __name__ == "__main__":
 
     # Create and run server (maintaining original flow)
     server = MCPServer()
-    server.run(transport=args.transport)
+    server.run(transport=args.transport, host=args.host, port=args.port)

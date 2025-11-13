@@ -1,0 +1,30 @@
+ARG BASE_TAG=latest
+FROM manus-base-python-deps:${BASE_TAG}
+
+# Unified Manus Sandbox Container - FAST BUILD
+# Uses pre-built base images for < 30 second builds
+
+LABEL maintainer="Manus AI"
+LABEL description="Unified sandbox with terminal, filesystem, and headed browser (fast build)"
+
+# Copy unified startup script (this is what changes most often)
+COPY start_unified_sandbox.sh /usr/local/bin/start_unified_sandbox.sh
+RUN chmod +x /usr/local/bin/start_unified_sandbox.sh
+
+# Expose all necessary ports
+# VNC server
+EXPOSE 5900
+# WebSocket VNC proxy
+EXPOSE 6080
+# Chrome DevTools Protocol
+EXPOSE 9222
+# Development servers range
+EXPOSE 8000-8100
+
+# Environment variables
+ENV DISPLAY=:99
+ENV VIEWPORT_WIDTH=1280
+ENV VIEWPORT_HEIGHT=720
+
+# Start unified sandbox
+CMD ["/usr/local/bin/start_unified_sandbox.sh"]

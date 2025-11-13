@@ -45,6 +45,12 @@ Build a production-ready browser automation system with:
 └────────────────────┘          └─────────────────────────┘
 ```
 
+**Legend:**
+
+- `browser-use library` issues all navigation/click actions described by the sequential-thinking plan; every action returns enriched results via the BrowserService.
+- `screenshot_manager` captures the viewport after each action and runs qwen3-vl analysis, feeding structured overlays back to the agent alongside DOM data from DevTools.
+- The SERP parser and DOM capture manager (detailed below) are invoked from the Backend Python box immediately after relevant browser-use calls.
+
 ### **Port Functions:**
 
 - **Port 6080 (WebSocket VNC)** = 👀 **Eyes**
@@ -56,6 +62,45 @@ Build a production-ready browser automation system with:
   - Backend controls browser (browser-use)
   - Backend reads browser data (DevTools MCP)
   - Full automation + inspection
+
+### **Research Flow Enforcement Modules:**
+
+- **Sequential Thinking Orchestrator** – existing planner that produces the step-by-step workflow the browser automation must fulfil.
+- **SERP Parser Helper** – auto-parses Google SERPs (top five organic results) to seed exploration with structured `{title, url, snippet, relevance_score}` data.
+- **DOM Capture Manager** – wraps `extract_content` with 500 KB, content-aware truncation and compression, and merges results with screenshot/vision payloads.
+- **Exploration Tracker** – session state that counts successful DOM captures, handles `/skip_quota` overrides, and escalates repeated failures.
+- **Observation Logger** – streams structured JSON events and metrics (success rate, payload size, latency) for downstream monitoring and UI progress indicators.
+
+### **Browser-use Tooling Surface:**
+
+The backend exposes all 17 browser-use actions. Sequential thinking plans choose among them, while BrowserService attaches screenshots, vision analysis, DOM payloads, and metrics after every successful call.
+
+- **Navigation & Tab Control**
+  - `go_to_url` / `navigate` – load target URLs; primary entry point for each exploration step.
+  - `go_back` – step backward in history when a path proves irrelevant.
+  - `open_tab` – open a new tab for parallel investigations.
+  - `close_tab` – close tabs to reduce clutter.
+  - `switch_tab` – jump between open tabs by index.
+- **Search**
+  - `web_search` – perform Google queries; immediately followed by SERP parsing.
+- **Interaction**
+  - `click_element` – interact with overlay-numbered elements.
+  - `input_text` – fill inputs by index.
+  - `send_keys` – dispatch key combinations (e.g., shortcuts, Enter).
+  - `press_key` – (if exposed) single key presses for granular control.
+- **Scrolling & Positioning**
+  - `scroll_down` / `scroll_up` – move by pixel amounts when page metrics indicate more content.
+  - `scroll_to_text` – jump directly to text anchors.
+- **Form Utilities**
+  - `get_dropdown_options` – inspect dropdown contents prior to selection.
+  - `select_dropdown_option` – choose a dropdown value by index/text.
+- **Timing & Extraction**
+  - `wait` – pause for animations, loads, or throttled resources.
+  - `extract_content` – gather DOM/text via the DOM Capture Manager (auto-invoked post-navigation as well).
+- **Advanced Automation**
+  - `execute_js` – run arbitrary JavaScript for any Playwright-level capability.
+
+These tools map one-to-one with the catalog in `load_browser_use_tools.py`, ensuring the research agent can fall back to any low-level operation needed for complex pages.
 
 ---
 
@@ -84,7 +129,7 @@ Build a production-ready browser automation system with:
 ### 4. Multi-Model LLM Router ✅
 - [x] llm_router.py with 4-model architecture
 - [x] DeepSeek (cloud) for planning
-- [x] qwen2.5-coder (local) for code generation
+- [x] qwen3-coder (local) for code generation
 - [x] Linux-Buster (local) for terminal commands
 - [x] qwen3-vl:4b (local) for vision
 - [x] Parallel execution with asyncio.gather()

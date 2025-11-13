@@ -31,6 +31,11 @@ class BaseAgent(BaseModel, ABC):
 
     # Dependencies
     llm: LLM = Field(default_factory=LLM, description="Language model instance")
+    llm_config_name: Optional[str] = Field(
+        default=None,
+        description="Optional explicit config.llm key for this agent",
+        exclude=True,
+    )
     memory: Memory = Field(default_factory=Memory, description="Agent's memory store")
     state: AgentState = Field(
         default=AgentState.IDLE, description="Current agent state"
@@ -50,7 +55,10 @@ class BaseAgent(BaseModel, ABC):
     def initialize_agent(self) -> "BaseAgent":
         """Initialize agent with default settings if not provided."""
         if self.llm is None or not isinstance(self.llm, LLM):
-            self.llm = LLM(config_name=self.name.lower())
+            preferred_key = self.llm_config_name or self.name.lower()
+            config_keys = config.llm.keys()
+            config_name = preferred_key if preferred_key in config_keys else "default"
+            self.llm = LLM(config_name=config_name)
         if not isinstance(self.memory, Memory):
             self.memory = Memory()
         return self

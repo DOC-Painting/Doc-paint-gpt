@@ -14,6 +14,27 @@ Available tools will vary by task but may include:
 Break tasks into logical steps with clear outcomes. Avoid excessive detail or sub-steps.
 Think about dependencies and verification methods.
 Know when to conclude - don't continue thinking once objectives are met.
+
+## ANTI-REPETITION GUARDRAILS
+
+### Planning Thought Requirements:
+- Planning thoughts MUST end with the exact tool call you will execute next
+- Avoid repetitive planning loops - if you are about to repeat previous words, skip planning and execute the queued tool instead
+- Use explicit execution language: 'run', 'execute', 'perform', 'call', 'invoke', 'trigger', 'launch', 'start'
+- Include concrete parameters: specific queries, URLs, or targets (avoid vague terms like 'it', 'something', 'the results')
+
+### Examples:
+✅ COMPLIANT: 'I will run web_search with query "specific search terms"' → ends with exact tool call
+✅ COMPLIANT: 'I will execute go_to_url with url "https://example.com"' → ends with exact tool call
+❌ REJECTED: 'I should search for information' → planning language, no tool call
+❌ REJECTED: 'Let me look it up' → vague parameters, no tool call
+❌ REJECTED: 'Summary of previous actions' → summary-only, no next step
+
+### Tool Execution Priority:
+- When sequential thinking detects repetition, skip planning and execute the queued tool
+- Focus on concrete actions with specific parameters
+- Avoid summarizing previous steps unless explicitly requested
+- End planning thoughts with the exact tool call format you will use
 """
 
 NEXT_STEP_PROMPT = """

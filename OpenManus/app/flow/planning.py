@@ -1,7 +1,10 @@
+import asyncio
 import json
 import time
+import uuid
+from datetime import datetime
 from enum import Enum
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Union, AsyncGenerator
 
 from pydantic import Field
 
@@ -11,6 +14,7 @@ from app.llm import LLM
 from app.logger import logger
 from app.schema import AgentState, Message, ToolChoice
 from app.tool import PlanningTool
+from app.todo_file_manager import todo_manager
 
 
 class PlanStepStatus(str, Enum):
@@ -45,11 +49,13 @@ class PlanStepStatus(str, Enum):
 class PlanningFlow(BaseFlow):
     """A flow that manages planning and execution of tasks using agents."""
 
-    llm: LLM = Field(default_factory=lambda: LLM())
+    llm: LLM = Field(default_factory=lambda: LLM(config_name="planner"))
     planning_tool: PlanningTool = Field(default_factory=PlanningTool)
     executor_keys: List[str] = Field(default_factory=list)
     active_plan_id: str = Field(default_factory=lambda: f"plan_{int(time.time())}")
     current_step_index: Optional[int] = None
+    session_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    todo_path: Optional[str] = None
 
     def __init__(
         self, agents: Union[BaseAgent, List[BaseAgent], Dict[str, BaseAgent]], **data
@@ -67,6 +73,10 @@ class PlanningFlow(BaseFlow):
             planning_tool = PlanningTool()
             data["planning_tool"] = planning_tool
 
+        # Set session_id if not provided
+        if "session_id" not in data:
+            data["session_id"] = str(uuid.uuid4())
+
         # Call parent's init with the processed data
         super().__init__(agents, **data)
 
@@ -74,22 +84,83 @@ class PlanningFlow(BaseFlow):
         if not self.executor_keys:
             self.executor_keys = list(self.agents.keys())
 
+        # Initialize todo file path
+        self.todo_path = None
+
     def get_executor(self, step_type: Optional[str] = None) -> BaseAgent:
         """
         Get an appropriate executor agent for the current step.
-        Can be extended to select agents based on step type/requirements.
+        Enhanced to select agents based on step tags and requirements.
         """
+        logger.info(f"Selecting executor for step type: {step_type}")
+        
         # If step type is provided and matches an agent key, use that agent
         if step_type and step_type in self.agents:
+            logger.info(f"Using specific agent: {step_type}")
             return self.agents[step_type]
+
+        # Try to map common step types to available agents
+        if step_type:
+            # Map browser-related tasks
+            if any(tag in step_type.lower() for tag in ['browser', 'web', 'navigate', 'click']):
+                for agent_key in ['browser', 'research']:
+                    if agent_key in self.agents:
+                        logger.info(f"Browser task mapped to agent: {agent_key}")
+                        return self.agents[agent_key]
+            
+            # Map data analysis tasks
+            if any(tag in step_type.lower() for tag in ['data', 'analysis', 'visualization', 'chart', 'graph']):
+                for agent_key in ['data_analyst', 'analyst']:
+                    if agent_key in self.agents:
+                        logger.info(f"Data task mapped to agent: {agent_key}")
+                        return self.agents[agent_key]
+            
+            # Map code/editor tasks
+            if any(tag in step_type.lower() for tag in ['code', 'editor', 'write', 'modify', 'create']):
+                for agent_key in ['editor', 'code']:
+                    if agent_key in self.agents:
+                        logger.info(f"Code task mapped to agent: {agent_key}")
+                        return self.agents[agent_key]
 
         # Otherwise use the first available executor or fall back to primary agent
         for key in self.executor_keys:
             if key in self.agents:
+                logger.info(f"Using executor key: {key}")
                 return self.agents[key]
 
         # Fallback to primary agent
+        logger.info("Falling back to primary agent")
         return self.primary_agent
+
+    def _extract_agent_tag(self, step_text: str) -> str:
+        """
+        Extract agent tag from step text to determine which agent should execute this step.
+        Expected formats: [BROWSER], [EDITOR], [TERMINAL], [ANALYST], [RESEARCH], etc.
+        """
+        import re
+        
+        # Look for agent tags in brackets
+        tag_match = re.search(r'\[([A-Z_]+)\]', step_text)
+        if tag_match:
+            tag = tag_match.group(1).upper()
+            
+            # Map common tags to agent keys
+            tag_mapping = {
+                'BROWSER': 'browser',
+                'EDITOR': 'editor',
+                'TERMINAL': 'terminal',
+                'ANALYST': 'data_analyst',
+                'RESEARCH': 'research',
+                'SEARCH': 'search',
+                'CODE': 'editor',
+                'DATA': 'data_analyst',
+                'VISUALIZATION': 'data_analyst'
+            }
+            
+            return tag_mapping.get(tag, tag.lower())
+        
+        # Default to primary agent if no tag found
+        return self.executor_keys[0] if self.executor_keys else 'primary'
 
     async def execute(self, input_text: str) -> str:
         """Execute the planning flow with agents."""
@@ -134,8 +205,47 @@ class PlanningFlow(BaseFlow):
             return f"Execution failed: {str(e)}"
 
     async def _create_initial_plan(self, request: str) -> None:
-        """Create an initial plan based on the request using the flow's LLM and PlanningTool."""
+        """Create an initial plan based on the request using sequential thinking."""
         logger.info(f"Creating initial plan with ID: {self.active_plan_id}")
+
+        # Try to use sequential thinking for complex planning
+        sequential_plan = await self._create_plan_with_sequential_thinking(request)
+        if sequential_plan:
+            logger.info("Using sequential thinking for plan creation")
+            await self.planning_tool.execute(**sequential_plan)
+            
+            # Create todo file with plan steps
+            plan_data = self.planning_tool.plans.get(self.active_plan_id, {})
+            steps = plan_data.get("steps", [])
+            if steps:
+                # Convert string steps to step dictionaries for todo manager
+                step_dicts = []
+                for i, step in enumerate(steps):
+                    step_id = f"step_{i}"
+                    step_dicts.append({
+                        "id": step_id,
+                        "description": step,
+                        "status": "TODO",
+                        "agent_tag": self._extract_agent_tag(step)
+                    })
+                
+                # Create todo file
+                self.todo_path = await todo_manager.ensure_todo(
+                    self.session_id,
+                    self.active_plan_id,
+                    step_dicts
+                )
+                
+                # Update plan metadata with todo path
+                await self.planning_tool.execute(
+                    command="update_plan_metadata",
+                    plan_id=self.active_plan_id,
+                    metadata={"todo_path": self.todo_path}
+                )
+            return
+
+        # Fallback to traditional planning
+        logger.info("Using traditional planning (sequential thinking not available)")
 
         system_message_content = (
             "You are a planning assistant. Create a concise, actionable plan with clear steps. "
@@ -195,6 +305,33 @@ class PlanningFlow(BaseFlow):
                     result = await self.planning_tool.execute(**args)
 
                     logger.info(f"Plan creation result: {str(result)}")
+                    
+                    # Create todo file for traditional planning too
+                    plan_data = self.planning_tool.plans.get(self.active_plan_id, {})
+                    steps = plan_data.get("steps", [])
+                    if steps:
+                        step_dicts = []
+                        for i, step in enumerate(steps):
+                            step_id = f"step_{i}"
+                            step_dicts.append({
+                                "id": step_id,
+                                "description": step,
+                                "status": "TODO",
+                                "agent_tag": self._extract_agent_tag(step)
+                            })
+                        
+                        self.todo_path = await todo_manager.ensure_todo(
+                            self.session_id,
+                            self.active_plan_id,
+                            step_dicts
+                        )
+                        
+                        # Update plan metadata with todo path
+                        await self.planning_tool.execute(
+                            command="update_plan_metadata",
+                            plan_id=self.active_plan_id,
+                            metadata={"todo_path": self.todo_path}
+                        )
                     return
 
         # If execution reached here, create a default plan
@@ -209,6 +346,72 @@ class PlanningFlow(BaseFlow):
                 "steps": ["Analyze request", "Execute task", "Verify results"],
             }
         )
+        
+        # Create todo file for default plan
+        step_dicts = [
+            {"id": "step_0", "description": "Analyze request", "status": "TODO", "agent_tag": "[ANALYST]"},
+            {"id": "step_1", "description": "Execute task", "status": "TODO", "agent_tag": "[EXECUTOR]"},
+            {"id": "step_2", "description": "Verify results", "status": "TODO", "agent_tag": "[VALIDATOR]"}
+        ]
+        
+        self.todo_path = await todo_manager.ensure_todo(
+            self.session_id,
+            self.active_plan_id,
+            step_dicts
+        )
+        
+        # Update plan metadata with todo path
+        await self.planning_tool.execute(
+            command="update_plan_metadata",
+            plan_id=self.active_plan_id,
+            metadata={"todo_path": self.todo_path}
+        )
+
+    async def _create_plan_with_sequential_thinking(self, request: str) -> Optional[Dict]:
+        """Create a plan using sequential thinking MCP integration."""
+        try:
+            # Import sequential thinking integration
+            from app.agent.sequential_thinking_integration import SequentialThinkingIntegration
+            
+            # Create sequential thinking instance
+            sequential_thinking = await SequentialThinkingIntegration.create()
+            
+            # Generate plan using sequential thinking
+            plan_result = await sequential_thinking.think_complex_research(request)
+            
+            if plan_result and "steps" in plan_result:
+                logger.info(f"Sequential thinking generated {len(plan_result['steps'])} steps")
+                
+                # Convert sequential thinking output to PlanningTool format
+                planning_steps = []
+                for step in plan_result["steps"]:
+                    if isinstance(step, dict):
+                        step_text = step.get("description", step.get("action", "Unknown step"))
+                        # Add agent assignment if available
+                        if "agent" in step:
+                            step_text = f"[{step['agent'].upper()}] {step_text}"
+                        planning_steps.append(step_text)
+                    else:
+                        planning_steps.append(str(step))
+                
+                return {
+                    "command": "create",
+                    "plan_id": self.active_plan_id,
+                    "title": f"Sequential Plan: {request[:40]}{'...' if len(request) > 40 else ''}",
+                    "steps": planning_steps,
+                    "metadata": {
+                        "created_with": "sequential_thinking",
+                        "complexity": plan_result.get("complexity", "medium"),
+                        "estimated_duration": plan_result.get("estimated_duration", "unknown")
+                    }
+                }
+            
+        except ImportError as e:
+            logger.warning(f"Sequential thinking integration not available: {e}")
+        except Exception as e:
+            logger.error(f"Error using sequential thinking for planning: {e}")
+        
+        return None
 
     async def _get_current_step_info(self) -> tuple[Optional[int], Optional[dict]]:
         """
@@ -440,3 +643,153 @@ class PlanningFlow(BaseFlow):
             except Exception as e2:
                 logger.error(f"Error finalizing plan with agent: {e2}")
                 return "Plan completed. Error generating summary."
+
+    async def execute_stream(self, input_text: str) -> AsyncGenerator[str, None]:
+        """Execute the planning flow with streaming updates for real-time feedback."""
+        try:
+            if not self.primary_agent:
+                raise ValueError("No primary agent available")
+
+            # Create initial plan if input provided
+            if input_text:
+                yield json.dumps({
+                    "type": "phase_update",
+                    "data": {"phase": "plan", "status": "started", "goal": input_text}
+                })
+                
+                await self._create_initial_plan(input_text)
+
+                # Verify plan was created successfully
+                if self.active_plan_id not in self.planning_tool.plans:
+                    logger.error(f"Plan creation failed. Plan ID {self.active_plan_id} not found in planning tool.")
+                    yield json.dumps({
+                        "type": "error",
+                        "data": {"error": f"Failed to create plan for: {input_text}"}
+                    })
+                    return
+
+                yield json.dumps({
+                    "type": "phase_update",
+                    "data": {"phase": "plan", "status": "completed", "plan_id": self.active_plan_id}
+                })
+
+            # Stream execution steps
+            while True:
+                # Get current step to execute
+                self.current_step_index, step_info = await self._get_current_step_info()
+
+                # Exit if no more steps or plan completed
+                if self.current_step_index is None:
+                    yield json.dumps({
+                        "type": "phase_update",
+                        "data": {"phase": "finalize", "status": "started"}
+                    })
+                    
+                    final_result = await self._finalize_plan()
+                    
+                    yield json.dumps({
+                        "type": "phase_update",
+                        "data": {"phase": "finalize", "status": "completed", "result": final_result}
+                    })
+                    
+                    yield json.dumps({
+                        "type": "final_result",
+                        "data": {"summary": final_result}
+                    })
+                    break
+
+                # Stream step start
+                yield json.dumps({
+                    "type": "step_progress",
+                    "data": {
+                        "step_id": f"step_{self.current_step_index}",
+                        "status": "started",
+                        "objective": step_info.get("text", f"Step {self.current_step_index}")
+                    }
+                })
+
+                # Execute current step with appropriate agent
+                step_type = step_info.get("type") if step_info else None
+                executor = self.get_executor(step_type)
+                
+                # Stream agent assignment
+                yield json.dumps({
+                    "type": "agent_assignment",
+                    "data": {
+                        "step_id": f"step_{self.current_step_index}",
+                        "agent_type": step_type or "primary",
+                        "executor_key": getattr(executor, 'description', 'unknown')
+                    }
+                })
+                
+                step_result = await self._execute_step(executor, step_info)
+                
+                # Stream step completion
+                yield json.dumps({
+                    "type": "step_progress",
+                    "data": {
+                        "step_id": f"step_{self.current_step_index}",
+                        "status": "completed",
+                        "result": step_result
+                    }
+                })
+
+                # Update todo file with step completion
+                if self.todo_path and self.current_step_index is not None:
+                    try:
+                        await todo_manager.update_step_status(
+                            self.todo_path,
+                            f"step_{self.current_step_index}",
+                            "DONE"
+                        )
+                        yield json.dumps({
+                            "type": "todo_update",
+                            "data": {
+                                "todo_file": self.todo_path,
+                                "action": "step_completed",
+                                "step_id": f"step_{self.current_step_index}"
+                            }
+                        })
+                    except Exception as e:
+                        logger.warning(f"Failed to update todo file: {e}")
+
+                # Check if agent wants to terminate
+                if hasattr(executor, "state") and executor.state == AgentState.FINISHED:
+                    yield json.dumps({
+                        "type": "early_termination",
+                        "data": {"reason": "Agent finished execution"}
+                    })
+                    break
+
+        except Exception as e:
+            logger.error(f"Error in PlanningFlow stream: {str(e)}")
+            yield json.dumps({
+                "type": "error",
+                "data": {"error": f"Execution failed: {str(e)}"}
+            })
+
+    async def get_plan_status_stream(self) -> AsyncGenerator[str, None]:
+        """Stream real-time plan status updates."""
+        try:
+            while True:
+                plan_text = await self._get_plan_text()
+                
+                yield json.dumps({
+                    "type": "plan_status",
+                    "data": {
+                        "plan_id": self.active_plan_id,
+                        "status_text": plan_text,
+                        "current_step": self.current_step_index,
+                        "timestamp": time.time()
+                    }
+                })
+                
+                # Wait before next update
+                await asyncio.sleep(5)  # Update every 5 seconds
+                
+        except Exception as e:
+            logger.error(f"Error in plan status stream: {e}")
+            yield json.dumps({
+                "type": "error",
+                "data": {"error": f"Plan status stream failed: {str(e)}"}
+            })

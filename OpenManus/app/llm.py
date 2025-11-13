@@ -530,6 +530,77 @@ class LLM:
             logger.exception(f"Unexpected error in ask")
             raise
 
+    @retry(
+        wait=wait_random_exponential(min=1, max=60),
+        stop=stop_after_attempt(6),
+        retry=retry_if_exception_type((OpenAIError, Exception, ValueError)),
+    )
+    async def complete(
+        self,
+        prompt: str,
+        *,
+        suffix: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+    ) -> str:
+        """Call the completion (prompt/suffix) endpoint, useful for fill-in-the-middle."""
+
+        if not hasattr(self.client, "completions"):
+            raise ValueError("Configured LLM client does not support completions endpoint")
+
+        try:
+            input_tokens = self.count_tokens(prompt) + (
+                self.count_tokens(suffix) if suffix else 0
+            )
+
+            if not self.check_token_limit(input_tokens):
+                error_message = self.get_limit_error_message(input_tokens)
+                raise TokenLimitExceeded(error_message)
+
+            params = {
+                "model": self.model,
+                "prompt": prompt,
+                "max_tokens": max_tokens if max_tokens is not None else self.max_tokens,
+                "temperature": temperature if temperature is not None else self.temperature,
+            }
+            if suffix is not None:
+                params["suffix"] = suffix
+
+            response = await self.client.completions.create(**params)
+
+            if not response.choices or response.choices[0].text is None:
+                raise ValueError("Empty or invalid response from completion endpoint")
+
+            usage = getattr(response, "usage", None)
+            if usage:
+                prompt_tokens = getattr(usage, "prompt_tokens", 0)
+                completion_tokens = getattr(usage, "completion_tokens", 0)
+                self.update_token_count(prompt_tokens, completion_tokens)
+            else:
+                # Estimate tokens if usage not provided
+                completion_tokens = self.count_tokens(response.choices[0].text)
+                self.update_token_count(input_tokens, completion_tokens)
+
+            return response.choices[0].text
+
+        except TokenLimitExceeded:
+            raise
+        except ValueError:
+            logger.exception("Validation error during completion")
+            raise
+        except OpenAIError as oe:
+            logger.exception("OpenAI API error during completion")
+            if isinstance(oe, AuthenticationError):
+                logger.error("Authentication failed. Check API key.")
+            elif isinstance(oe, RateLimitError):
+                logger.error("Rate limit exceeded. Consider increasing retry attempts.")
+            elif isinstance(oe, APIError):
+                logger.error(f"API error: {oe}")
+            raise
+        except Exception:
+            logger.exception("Unexpected error in completion")
+            raise
+
     async def ask_stream(
         self,
         messages: List[Union[dict, Message]],

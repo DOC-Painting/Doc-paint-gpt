@@ -91,15 +91,39 @@ echo ""
 # Check Ollama models
 if curl -s http://localhost:11434/api/tags > /dev/null 2>&1; then
     if ollama list | grep -q "nomic-embed-text:v1.5"; then
-        echo -e "${GREEN}✅ nomic-embed-text:v1.5 (embeddings)${NC}"
+        echo -e "${GREEN}✅ nomic-embed-text:v1.5 (embeddings 768d)${NC}"
     else
         echo -e "${YELLOW}⚠️  nomic-embed-text:v1.5 not found${NC}"
     fi
     
-    if ollama list | grep -q "gemma3:27b-it-qat"; then
-        echo -e "${GREEN}✅ gemma3:27b-it-qat (vision)${NC}"
+    if ollama list | grep -q "qwen3-vl:4b"; then
+        echo -e "${GREEN}✅ qwen3-vl:4b (vision)${NC}"
     else
-        echo -e "${YELLOW}⚠️  gemma3:27b-it-qat not found. Pull with: ollama pull gemma3:27b-it-qat${NC}"
+        echo -e "${YELLOW}⚠️  qwen3-vl:4b not found${NC}"
+    fi
+    
+    if ollama list | grep -q "qwen3-coder:latest"; then
+        echo -e "${GREEN}✅ qwen3-coder:latest (coding)${NC}"
+    else
+        echo -e "${YELLOW}⚠️  qwen3-coder:latest not found${NC}"
+    fi
+    
+    if ollama list | grep -q "gemma3:27b"; then
+        echo -e "${GREEN}✅ gemma3:27b (main)${NC}"
+    else
+        echo -e "${YELLOW}⚠️  gemma3:27b not found${NC}"
+    fi
+    
+    if ollama list | grep -q "gemma3:27b-it-qat"; then
+        echo -e "${GREEN}✅ gemma3:27b-it-qat (instruction thinking)${NC}"
+    else
+        echo -e "${YELLOW}⚠️  gemma3:27b-it-qat not found${NC}"
+    fi
+    
+    if ollama list | grep -q "comanderanch/Linux-Buster:latest"; then
+        echo -e "${GREEN}✅ comanderanch/Linux-Buster:latest (terminal)${NC}"
+    else
+        echo -e "${YELLOW}⚠️  comanderanch/Linux-Buster:latest not found${NC}"
     fi
 fi
 

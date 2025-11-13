@@ -1,0 +1,95 @@
+FROM python:3.12-slim
+
+# Unified Manus Sandbox Container
+# Combines: Terminal + File System + Browser with VNC
+# For browser-use agent with full control
+
+LABEL maintainer="Manus AI"
+LABEL description="Unified sandbox with terminal, filesystem, and headed browser"
+
+# Environment variables
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# Install system packages
+RUN apt-get update && apt-get install -y \
+    # Terminal basics
+    bash \
+    zsh \
+    curl \
+    wget \
+    git \
+    vim \
+    nano \
+    htop \
+    net-tools \
+    iputils-ping \
+    # Programming languages
+    nodejs \
+    npm \
+    # Browser infrastructure (VNC)
+    xvfb \
+    x11vnc \
+    websockify \
+    # Utilities
+    jq \
+    tree \
+    unzip \
+    procps \
+    socat \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create workspace directory
+RUN mkdir -p /workspace /workspace/.chrome-data
+WORKDIR /workspace
+
+# Install uv (fast Python package manager - from browser-use)
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/
+
+# Set up Python environment
+RUN python3 -m pip install --root-user-action=ignore --upgrade pip setuptools wheel
+
+# Install browser-use (includes playwright as dependency!)
+RUN pip install --root-user-action=ignore --no-cache-dir browser-use~=0.1.40
+
+# Install Chromium via Playwright (browser-use uses this)
+RUN echo "Installing chromium browser for browser-use..." && \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/playwright playwright install chromium --with-deps && \
+    ln -s /opt/playwright/chromium-*/chrome-linux/chrome /usr/bin/chromium-browser && \
+    chmod -R 755 /opt/playwright && \
+    echo "Chromium installed successfully for browser-use"
+
+# Install common Python packages for development
+RUN pip install --root-user-action=ignore --no-cache-dir \
+    flask \
+    fastapi \
+    uvicorn \
+    requests \
+    beautifulsoup4 \
+    pandas \
+    numpy
+
+# Copy unified startup script
+COPY start_unified_sandbox.sh /usr/local/bin/start_unified_sandbox.sh
+RUN chmod +x /usr/local/bin/start_unified_sandbox.sh
+
+# Expose all necessary ports
+# VNC server
+EXPOSE 5900
+# WebSocket VNC proxy
+EXPOSE 6080
+# Chrome DevTools Protocol (proxy port)
+EXPOSE 19222
+# Development servers range
+EXPOSE 8000-8100
+
+# Environment variables
+ENV DISPLAY=:99
+ENV VIEWPORT_WIDTH=1280
+ENV VIEWPORT_HEIGHT=720
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+
+# Start unified sandbox (Chrome starts immediately on container launch)
+CMD ["/usr/local/bin/start_unified_sandbox.sh"]

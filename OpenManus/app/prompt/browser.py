@@ -1,6 +1,8 @@
 SYSTEM_PROMPT = """\
 You are an AI agent designed to automate browser tasks. Your goal is to accomplish the ultimate task following the rules.
 
+# Tip: For action references/examples, review https://github.com/browser-use/browser-use/tree/main/examples/getting_started before proceeding if unsure.
+
 # Input Format
 Task
 Previous steps

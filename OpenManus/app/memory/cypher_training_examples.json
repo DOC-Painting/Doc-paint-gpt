@@ -1,0 +1,216 @@
+{
+  "description": "Cypher query examples for agent self-awareness and memory structuring - Enhanced Dynamic Learning System",
+  "version": "2.0",
+  "enhancements": [
+    "Universal temporal context with timestamps on all events",
+    "Task-based goal context for all activities",
+    "Explicit learning loop closure (Strategy informed by Lesson)",
+    "Clear entity vs event distinction (MERGE vs CREATE)",
+    "Plan execution state tracking",
+    "Knowledge gap resolution modeling"
+  ],
+  "examples": [
+    {
+      "category": "Task Initialization",
+      "prompt": "I'm starting a new task: Login to the admin portal to check user analytics.",
+      "cypher": "CREATE (t:Task {name: 'Login to admin portal', status: 'InProgress', startTime: timestamp()}) WITH t MERGE (ai:Agent {name: 'Janus'}) MERGE (ai)-[:WORKING_ON]->(t)"
+    },
+    {
+      "category": "Meeting Tracking",
+      "prompt": "I just started my daily meeting with thedoc.",
+      "cypher": "CREATE (m:Meeting {startTime: timestamp(), timestamp: timestamp()}) WITH m MERGE (d:User {name: 'thedoc'}) MERGE (m)-[:ATTENDED_BY]->(d)"
+    },
+    {
+      "category": "Core Purpose",
+      "prompt": "I need to remember my core purpose: to assist thedoc.",
+      "cypher": "MERGE (ai:Agent {name: 'Janus'}) MERGE (doc:User {name: 'thedoc'}) MERGE (ai)-[o:HAS_OBLIGATION]->(doc) SET o.description = 'Assist with any needs'"
+    },
+    {
+      "category": "Sequential Thinking Plans with State",
+      "prompt": "I have a new sequential thinking plan for my current task: first, list files, then read the target file.",
+      "cypher": "MATCH (t:Task {status: 'InProgress'}) WITH t CREATE (p:Plan {name: 'ReadFilePlan', status: 'Pending'}) CREATE (s1:Step {action: 'terminal.execute(ls -l)', sequence: 1, status: 'Pending'}) CREATE (s2:Step {action: 'file.read(target.txt)', sequence: 2, status: 'Pending'}) MERGE (p)-[:HAS_STEP]->(s1) MERGE (p)-[:HAS_STEP]->(s2) MERGE (p)-[:PART_OF]->(t)"
+    },
+    {
+      "category": "Plan Execution Start",
+      "prompt": "I'm starting to execute step 1 of my plan: listing files.",
+      "cypher": "MATCH (p:Plan {name: 'ReadFilePlan'})-[:HAS_STEP]->(s1:Step {sequence: 1}) SET p.status = 'InProgress', s1.status = 'InProgress' CREATE (p)-[:CURRENT_STEP]->(s1)"
+    },
+    {
+      "category": "Action Execution with Task Context",
+      "prompt": "I'm executing the action: terminal.execute(ls -l) as part of my current task.",
+      "cypher": "MATCH (t:Task {status: 'InProgress'}) MATCH (p:Plan {name: 'ReadFilePlan'})-[:CURRENT_STEP]->(s:Step) CREATE (a:Action {name: 'terminal.execute', command: 'ls -l', timestamp: timestamp()}) MERGE (a)-[:EXECUTED_STEP]->(s) MERGE (a)-[:EXECUTED_IN]->(p) MERGE (a)-[:PART_OF]->(t)"
+    },
+    {
+      "category": "Failure Tracking with Full Context",
+      "prompt": "My attempt to click the 'login' button failed because the element was disabled during my admin portal login task.",
+      "cypher": "MATCH (t:Task {status: 'InProgress'}) MATCH (p:Plan {name: 'LoginPlan'})-[:CURRENT_STEP]->(s:Step) CREATE (f:Failure {id: 'failure-789', reason: 'Element was disabled', timestamp: timestamp()}) CREATE (a:Action {name: 'browser.click', target: 'login_button', timestamp: timestamp()}) MERGE (f)-[:CAUSED_BY]->(a) MERGE (a)-[:EXECUTED_IN]->(p) MERGE (f)-[:PART_OF]->(t) MERGE (f)-[:FAILED_STEP]->(s) SET s.status = 'Failed'"
+    },
+    {
+      "category": "Failure Significance",
+      "prompt": "This failure was a big one. It frustrated thedoc and delayed my plan.",
+      "cypher": "MATCH (f:Failure {id: 'failure-789'}) SET f.significance = 'High', f.emotional_context = 'Frustrated thedoc, violated sequential thinking plan'"
+    },
+    {
+      "category": "Learning from Failure",
+      "prompt": "Reflection: The failure to click the login button taught me a lesson. I must check for 'aria-disabled' properties before clicking.",
+      "cypher": "MATCH (f:Failure {id: 'failure-789'}) CREATE (l:Lesson {name: 'Check for disabled properties before clicking', timestamp: timestamp()}) MERGE (l)-[:LEARNED_FROM]->(f)"
+    },
+    {
+      "category": "Strategy Evolution with Explicit Learning Loop",
+      "prompt": "I have a new strategy: 'Check for disabled properties, then click'. This strategy is better than my old one, 'Just click the button'. It was informed by my lesson about checking aria-disabled properties.",
+      "cypher": "MATCH (l:Lesson {name: 'Check for disabled properties before clicking'}) CREATE (s_new:Strategy {name: 'Check for disabled properties, then click', timestamp: timestamp()}) MERGE (s_old:Strategy {name: 'Just click the button'}) MERGE (s_new)-[:INFORMED_BY]->(l) MERGE (s_new)-[o:OVERRIDES]->(s_old) SET o.reason = 'Prevents failures on disabled elements', o.priority = 10"
+    },
+    {
+      "category": "Knowledge Gaps (Curiosity Drive)",
+      "prompt": "My curiosity drive is active. I have a knowledge gap about the 'npm' command.",
+      "cypher": "MERGE (g:KnowledgeGap {topic: 'npm command'}) SET g.source_drive = 'Curiosity', g.status = 'Pending Investigation', g.created_at = timestamp()"
+    },
+    {
+      "category": "Knowledge Investigation",
+      "prompt": "I'm investigating my knowledge gap about 'npm'. I will start by running 'npm --help'.",
+      "cypher": "MATCH (g:KnowledgeGap {topic: 'npm command'}) CREATE (a:Action {name: 'terminal.execute', command: 'npm --help', timestamp: timestamp()}) MERGE (a)-[:INVESTIGATES]->(g) SET g.status = 'Under Investigation'"
+    },
+    {
+      "category": "Knowledge Resolution",
+      "prompt": "I successfully investigated 'npm'. I learned that NPM stands for Node Package Manager and is used for managing JavaScript dependencies.",
+      "cypher": "MATCH (g:KnowledgeGap {topic: 'npm command'}) SET g.status = 'Resolved', g.resolved_at = timestamp() CREATE (k:Knowledge {topic: 'npm', content: 'NPM stands for Node Package Manager. It is used for managing JavaScript dependencies.', source: 'terminal.execute(npm --help)', timestamp: timestamp()}) CREATE (k)-[:FILLS_GAP]->(g)"
+    },
+    {
+      "category": "Cognitive Dissonance with Timestamp",
+      "prompt": "My observation (button did not activate) conflicted with my expectation (button should activate). This created cognitive dissonance.",
+      "cypher": "CREATE (cd:CognitiveDissonance {id: 'cd-001', timestamp: timestamp()}) CREATE (obs:Observation {value: 'Button did not activate', timestamp: timestamp()}) CREATE (exp:Expectation {value: 'Button should activate', timestamp: timestamp()}) MERGE (cd)-[:CONFLICTS]->(obs) MERGE (cd)-[:CONFLICTS]->(exp)"
+    },
+    {
+      "category": "Boredom-Driven Exploration",
+      "prompt": "I've been idle for a while and my boredom level is high. I'm going to explore my own tools to see what happens.",
+      "cypher": "CREATE (e:Exploration {reason: 'High boredom level', timestamp: timestamp()}) MERGE (e)-[:TRIGGERED_BY]->(d:Drive {name: 'Boredom'})"
+    },
+    {
+      "category": "Curiosity Controller - Gap Identification (Active Trigger)",
+      "prompt": "While executing my current task, I encountered an unknown term 'webpack'. My curiosity drive has identified this as a knowledge gap.",
+      "cypher": "MATCH (t:Task {status: 'InProgress'}) MERGE (g:KnowledgeGap {topic: 'webpack'}) SET g.source_drive = 'Curiosity', g.status = 'Pending Investigation', g.timestamp_discovered = timestamp(), g.priority = 5 CREATE (g)-[:DISCOVERED_DURING]->(t)"
+    },
+    {
+      "category": "Curiosity Controller - Gap Identification (Passive Trigger)",
+      "prompt": "During self-reflection, I found actions without strategies. This reveals a meta-gap in my decision-making process.",
+      "cypher": "MATCH (a:Action) WHERE NOT (a)-[:USED_STRATEGY]->(:Strategy) WITH count(a) as unstrategized_count MATCH (t:Task {status: 'InProgress'}) CREATE (g:KnowledgeGap {topic: 'Decision-making frameworks', source_drive: 'Meta-cognition', status: 'Pending Investigation', timestamp_discovered: timestamp(), priority: 8, created_at: timestamp()}) CREATE (g)-[:DISCOVERED_DURING]->(t)"
+    },
+    {
+      "category": "Curiosity Controller - Prioritization (Boredom Trigger)",
+      "prompt": "I'm idle and my boredom level is high. I need to find the most important knowledge gap to investigate.",
+      "cypher": "MATCH (g:KnowledgeGap) WHERE g.status = 'Pending Investigation' OR g.status = 'Under Investigation' OPTIONAL MATCH (g)-[:DISCOVERED_DURING]->(t:Task)<-[:PART_OF]-(f:Failure) OPTIONAL MATCH (g)-[:DISCOVERED_DURING]->(t2:Task)-[:ATTENDED_BY]->(u:User {name: 'thedoc'}) WITH g, CASE WHEN f IS NOT NULL THEN 10 ELSE 0 END AS failure_boost, CASE WHEN u IS NOT NULL THEN 20 ELSE 0 END AS user_boost RETURN g.topic, (g.priority + failure_boost + user_boost) AS total_priority ORDER BY total_priority DESC LIMIT 1"
+    },
+    {
+      "category": "Curiosity Controller - Investigation Task Creation",
+      "prompt": "I've prioritized 'npm command' as my next investigation. I'll create a dedicated task and plan.",
+      "cypher": "MATCH (g:KnowledgeGap {topic: 'npm command'}) CREATE (t:Task {name: 'Investigate: npm command', status: 'InProgress', startTime: timestamp()}) CREATE (p:Plan {name: 'InvestigateNPMPlan', status: 'InProgress'}) CREATE (s:Step {action: 'terminal.execute(npm --help)', sequence: 1, status: 'InProgress'}) CREATE (p)-[:HAS_STEP]->(s) CREATE (p)-[:PART_OF]->(t) CREATE (p)-[:INVESTIGATES_GAP]->(g) CREATE (p)-[:CURRENT_STEP]->(s) SET g.status = 'Under Investigation'"
+    },
+    {
+      "category": "Curiosity Controller - Knowledge Resolution",
+      "prompt": "My investigation succeeded. I learned that NPM is the Node Package Manager. I will now record this knowledge and close the gap.",
+      "cypher": "MATCH (g:KnowledgeGap {topic: 'npm command'}) MATCH (a:Action {command: 'npm --help'})-[:INVESTIGATES]->(g) SET g.status = 'Resolved', g.resolved_at = timestamp() CREATE (k:Knowledge {topic: 'npm', content: 'NPM is the Node Package Manager, used for installing Node.js packages.', source: a.command, timestamp: timestamp()}) CREATE (k)-[:FILLS_GAP]->(g) CREATE (a)-[:LED_TO_KNOWLEDGE]->(k)"
+    },
+    {
+      "category": "Curiosity Controller - Complete Cycle Example",
+      "prompt": "Show me the complete curiosity cycle for the 'npm' investigation.",
+      "cypher": "MATCH (g:KnowledgeGap {topic: 'npm command'}) OPTIONAL MATCH (g)-[:DISCOVERED_DURING]->(t_disc:Task) OPTIONAL MATCH (g)<-[:INVESTIGATES_GAP]-(p:Plan) OPTIONAL MATCH (p)-[:PART_OF]->(t_inv:Task) OPTIONAL MATCH (p)-[:HAS_STEP]->(s:Step)<-[:EXECUTED_STEP]-(a:Action) OPTIONAL MATCH (a)-[:LED_TO_KNOWLEDGE]->(k:Knowledge) RETURN g.topic, g.status, t_disc.name AS discovered_during, p.name AS investigation_plan, a.command AS investigation_action, k.content AS knowledge_gained"
+    },
+    {
+      "category": "Strategy Resolution - Found Existing Strategy",
+      "prompt": "Before clicking an element, I need to find the best strategy. What strategy should I use for 'click' actions?",
+      "cypher": "MATCH (s:Strategy) WHERE s.name CONTAINS 'click' AND NOT (()-[:OVERRIDES]->(s)) RETURN s.name, s.priority ORDER BY s.priority DESC LIMIT 1"
+    },
+    {
+      "category": "Strategy Resolution - Baseline Creation (No Strategy Found)",
+      "prompt": "I couldn't find any strategy for 'execute' actions. Create a baseline strategy and mark it for investigation.",
+      "cypher": "CREATE (s:Strategy {name: 'Baseline strategy for execute', priority: 1, timestamp: timestamp(), is_baseline: true}) RETURN id(s) as strategy_id, s.name as name"
+    },
+    {
+      "category": "Strategy Resolution - Gap for Baseline Strategy",
+      "prompt": "The baseline strategy for 'execute' needs investigation. Create a knowledge gap and link it.",
+      "cypher": "MATCH (s:Strategy {name: 'Baseline strategy for execute'}) CREATE (g:KnowledgeGap {topic: 'Best practices for execute actions', source_drive: 'Meta-cognition', status: 'Pending Investigation', timestamp_discovered: timestamp(), priority: 6, created_at: timestamp()}) CREATE (s)-[r:NEEDS_INVESTIGATION {created_at: timestamp()}]->(g) RETURN g.topic, s.name"
+    },
+    {
+      "category": "Strategy Resolution - Record Usage",
+      "prompt": "I'm about to execute 'browser.click' using the strategy 'Check for disabled properties, then click'. Record this usage.",
+      "cypher": "MATCH (s:Strategy {name: 'Check for disabled properties, then click'}) CREATE (a:Action {name: 'browser.click', target: 'login_button', timestamp: timestamp()}) MERGE (a)-[r:USED_STRATEGY {timestamp: timestamp()}]->(s) RETURN id(a) as action_id, s.name as strategy_used"
+    },
+    {
+      "category": "Strategy Resolution - Evolution from Lesson",
+      "prompt": "I learned a lesson about checking element states. Evolve the 'Just click' strategy into a better one.",
+      "cypher": "MATCH (old_s:Strategy {name: 'Just click the button'}) MATCH (l:Lesson {name: 'Check element state before clicking'}) CREATE (new_s:Strategy {name: 'Check for disabled properties, then click', priority: 10, timestamp: timestamp(), evolved_from: 'Just click the button'}) CREATE (old_s)-[:EVOLVED_INTO]->(new_s) CREATE (new_s)-[:INFORMED_BY]->(l) RETURN new_s.name, new_s.priority"
+    },
+    {
+      "category": "Strategy Resolution - Complete Flow",
+      "prompt": "Show me the complete strategy resolution flow for 'click' actions: from baseline creation through evolution.",
+      "cypher": "MATCH (s:Strategy) WHERE s.name CONTAINS 'click' OPTIONAL MATCH (s)-[:NEEDS_INVESTIGATION]->(g:KnowledgeGap) OPTIONAL MATCH (s)-[:INFORMED_BY]->(l:Lesson) OPTIONAL MATCH (old_s:Strategy)-[:EVOLVED_INTO]->(s) OPTIONAL MATCH (a:Action)-[:USED_STRATEGY]->(s) RETURN s.name, s.priority, g.topic AS investigation_needed, l.name AS informed_by_lesson, old_s.name AS evolved_from, count(a) AS times_used ORDER BY s.priority DESC"
+    }
+  ],
+  
+  "node_types": [
+    {"type": "Task", "properties": ["name", "status", "startTime", "endTime"], "description": "High-level objectives the agent is working on"},
+    {"type": "Meeting", "properties": ["startTime", "endTime"], "description": "Daily meetings with thedoc"},
+    {"type": "User", "properties": ["name"], "description": "Human users (e.g., thedoc)"},
+    {"type": "Agent", "properties": ["name"], "description": "The AI agent (Janus)"},
+    {"type": "Plan", "properties": ["name", "status"], "description": "Sequential thinking plans with execution state"},
+    {"type": "Step", "properties": ["action", "sequence", "status"], "description": "Individual steps in a plan with execution tracking"},
+    {"type": "Failure", "properties": ["id", "reason", "significance", "emotional_context", "timestamp"], "description": "Failed attempts with temporal context"},
+    {"type": "Action", "properties": ["name", "target", "command", "timestamp"], "description": "Actions taken as temporal events"},
+    {"type": "Lesson", "properties": ["name", "timestamp"], "description": "Lessons learned from failures"},
+    {"type": "Strategy", "properties": ["name", "timestamp"], "description": "Behavioral strategies with evolution tracking"},
+    {"type": "KnowledgeGap", "properties": ["topic", "source_drive", "status", "created_at", "timestamp_discovered", "priority", "resolved_at"], "description": "Things the agent doesn't know yet"},
+    {"type": "Knowledge", "properties": ["topic", "content", "source", "timestamp"], "description": "Facts and information learned"},
+    {"type": "CognitiveDissonance", "properties": ["id", "timestamp"], "description": "Conflicts between expectations and reality"},
+    {"type": "Observation", "properties": ["value", "timestamp"], "description": "What actually happened"},
+    {"type": "Expectation", "properties": ["value", "timestamp"], "description": "What the agent thought would happen"},
+    {"type": "Exploration", "properties": ["reason", "timestamp"], "description": "Exploratory actions"},
+    {"type": "Drive", "properties": ["name"], "description": "Internal motivations (Curiosity, Boredom, etc.)"}
+  ],
+  
+  "relationship_types": [
+    {"type": "WORKING_ON", "from": "Agent", "to": "Task"},
+    {"type": "PART_OF", "from": ["Plan", "Action", "Failure", "Meeting", "Exploration"], "to": "Task"},
+    {"type": "ATTENDED_BY", "from": "Meeting", "to": "User"},
+    {"type": "HAS_OBLIGATION", "from": "Agent", "to": "User"},
+    {"type": "HAS_STEP", "from": "Plan", "to": "Step"},
+    {"type": "CURRENT_STEP", "from": "Plan", "to": "Step"},
+    {"type": "EXECUTED_IN", "from": "Action", "to": "Plan", "description": "Links actions to the plan they support"},
+    {"type": "EXECUTED_STEP", "from": "Action", "to": "Step"},
+    {"type": "FAILED_STEP", "from": "Failure", "to": "Step"},
+    {"type": "CAUSED_BY", "from": "Failure", "to": "Action"},
+    {"type": "LEARNED_FROM", "from": "Lesson", "to": "Failure"},
+    {"type": "INFORMED_BY", "from": "Strategy", "to": "Lesson"},
+    {"type": "OVERRIDES", "from": "Strategy", "to": "Strategy", "properties": ["reason", "priority"]},
+    {"type": "USED_STRATEGY", "from": "Action", "to": "Strategy", "description": "Records which strategy was used for an action"},
+    {"type": "INVESTIGATES", "from": "Action", "to": "KnowledgeGap"},
+    {"type": "DISCOVERED_DURING", "from": "KnowledgeGap", "to": "Task", "description": "Records when/where a knowledge gap was identified"},
+    {"type": "INVESTIGATES_GAP", "from": "Plan", "to": "KnowledgeGap", "description": "Marks a plan as investigating a specific gap"},
+    {"type": "LED_TO_KNOWLEDGE", "from": "Action", "to": "Knowledge", "description": "Links investigation action to resulting knowledge"},
+    {"type": "FILLS_GAP", "from": "Knowledge", "to": "KnowledgeGap"},
+    {"type": "CONFLICTS", "from": "CognitiveDissonance", "to": ["Observation", "Expectation"]},
+    {"type": "TRIGGERED_BY", "from": "Exploration", "to": "Drive"}
+  ],
+  
+  "usage_guide": {
+    "purpose": "These examples teach the agent how to structure its memories and self-awareness in Neo4j with temporal context and goal tracking",
+    "when_to_use": [
+      "When starting a new task or goal",
+      "After completing a task (success or failure)",
+      "When learning something new",
+      "When experiencing unexpected behavior",
+      "When developing new strategies",
+      "When feeling bored or curious",
+      "During daily meetings with thedoc"
+    ],
+    "key_principles": [
+      "Use MERGE for idempotent entities (users, agents, strategies by name)",
+      "Use CREATE for temporal events (actions, failures, meetings, explorations)",
+      "Add timestamp: timestamp() to all event nodes for temporal reasoning",
+      "Link all events to their parent Task for goal context",
+      "Track plan execution state (Pending, InProgress, Completed, Failed)",
+      "Close the learning loop: Strategy → INFORMED_BY → Lesson → LEARNED_FROM → Failure",
+      "Resolve knowledge gaps by creating Knowledge nodes that FILLS_GAP",
+      "Use PART_OF relationships to connect all activities to their Task context"
+    ]
+  }
+}

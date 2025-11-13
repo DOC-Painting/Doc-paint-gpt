@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useCallback } from 'react';
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
 import { AttachAddon } from 'xterm-addon-attach';
@@ -7,8 +7,12 @@ import { WebLinksAddon } from 'xterm-addon-web-links';
 import 'xterm/css/xterm.css';
 import { Terminal as TerminalIcon, Search, Maximize2, Minimize2, Palette } from 'lucide-react';
 
-const TERMINAL_WS_URL = 'ws://localhost:8000/api/terminal-ws';
-const RECONNECT_INTERVALS = [1000, 2000, 5000, 10000];
+const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+const wsHost = import.meta.env.VITE_BACKEND_HOST ?? window.location.hostname;
+const wsPort = import.meta.env.VITE_BACKEND_PORT ?? '8002';
+const TERMINAL_WS_URL = `${wsProtocol}//${wsHost}:${wsPort}/api/terminal-ws`;
+const MAX_RECONNECT_ATTEMPTS = 3;
+const RECONNECT_DELAYS = [1000, 2000, 4000];
 
 export default function TerminalTab() {
   const terminalRef = useRef(null);
@@ -16,8 +20,10 @@ export default function TerminalTab() {
   const socketRef = useRef(null);
   const searchAddonRef = useRef(null);
   const fitAddonRef = useRef(null);
+  const reconnectTimeoutRef = useRef(null);
+  const isMountedRef = useRef(true);
 
-  const [status, setStatus] = useState('Connecting...');
+  const [status, setStatus] = useState('Initializing...');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [theme, setTheme] = useState('dark');
   const [showSearch, setShowSearch] = useState(false);
@@ -53,80 +59,106 @@ export default function TerminalTab() {
     },
   };
 
-  const connectWebSocket = () => {
-    if (socketRef.current) return;
+  const cleanup = useCallback(() => {
+    if (reconnectTimeoutRef.current) {
+      clearTimeout(reconnectTimeoutRef.current);
+      reconnectTimeoutRef.current = null;
+    }
 
-    setStatus('Connecting...');
+    if (socketRef.current) {
+      try {
+        socketRef.current.close();
+      } catch (e) {
+        console.warn('Failed to close terminal socket gracefully', e);
+      }
+      socketRef.current = null;
+    }
+  }, []);
+
+  const connectWebSocket = useCallback(() => {
+    if (socketRef.current && (socketRef.current.readyState === WebSocket.CONNECTING || socketRef.current.readyState === WebSocket.OPEN)) {
+      console.log('⏸️ Terminal socket already active, skipping connect');
+      return;
+    }
+
+    if (reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
+      setStatus('Connection failed. Click to retry.');
+      return;
+    }
+
+    setStatus(reconnectAttempt === 0 ? 'Connecting...' : `Reconnecting (${reconnectAttempt + 1}/${MAX_RECONNECT_ATTEMPTS})...`);
+
     const socket = new WebSocket(TERMINAL_WS_URL);
     socketRef.current = socket;
 
     socket.onopen = () => {
+      if (!isMountedRef.current) {
+        socket.close();
+        return;
+      }
+
       setStatus('Connected');
       setReconnectAttempt(0);
-      console.log('🔌 WebSocket connected');
-
       const attachAddon = new AttachAddon(socket);
-      xtermRef.current.loadAddon(attachAddon);
+      xtermRef.current?.loadAddon(attachAddon);
     };
 
-    socket.onclose = (e) => {
-      setStatus(`Disconnected. Reconnecting...`);
-      console.warn('🚫 WebSocket closed:', e);
+    socket.onclose = (event) => {
+      if (!isMountedRef.current) return;
+
+      console.warn('🚫 Terminal socket closed', event);
       socketRef.current = null;
-      scheduleReconnect();
+
+      if (!event.wasClean && reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
+        const delay = RECONNECT_DELAYS[Math.min(reconnectAttempt, RECONNECT_DELAYS.length - 1)];
+        setStatus(`Disconnected. Reconnecting in ${delay / 1000}s...`);
+        reconnectTimeoutRef.current = setTimeout(() => {
+          if (isMountedRef.current) {
+            setReconnectAttempt((prev) => prev + 1);
+          }
+        }, delay);
+      } else {
+        setStatus(event.wasClean ? 'Disconnected' : 'Connection failed. Click to retry.');
+      }
     };
 
-    socket.onerror = (e) => {
-      setStatus('Error. Reconnecting...');
-      console.error('❌ WebSocket error:', e);
+    socket.onerror = (error) => {
+      if (!isMountedRef.current) return;
+      console.error('❌ Terminal socket error', error);
+      setStatus('Connection error');
     };
-  };
+  }, [reconnectAttempt]);
 
-  const disconnectWebSocket = () => {
-    if (socketRef.current) {
-      socketRef.current.close();
-      socketRef.current = null;
-    }
-  };
+  const handleManualReconnect = useCallback(() => {
+    cleanup();
+    setReconnectAttempt(0);
+    setTimeout(() => connectWebSocket(), 100);
+  }, [cleanup, connectWebSocket]);
 
-  const scheduleReconnect = () => {
-    // Don't reconnect if we already have an active socket
-    if (socketRef.current && socketRef.current.readyState !== WebSocket.CLOSED) {
-      console.log('⏸️ Socket still active, skipping reconnect');
-      return;
-    }
-    
-    if (reconnectAttempt < RECONNECT_INTERVALS.length) {
-      const delay = RECONNECT_INTERVALS[reconnectAttempt];
-      console.log(`⏳ Scheduling reconnect attempt ${reconnectAttempt + 1} in ${delay}ms`);
-      setTimeout(() => {
-        setReconnectAttempt(reconnectAttempt + 1);
-        connectWebSocket();
-      }, delay);
-    } else {
-      setStatus('Failed to reconnect. Click to retry.');
-    }
-  };
+  const disconnectWebSocket = useCallback(() => {
+    cleanup();
+    setStatus('Disconnected');
+  }, [cleanup]);
 
   const toggleFullscreen = () => {
     const elem = terminalRef.current?.parentElement;
-    if (elem) {
-      if (!document.fullscreenElement) {
-        elem.requestFullscreen().catch(console.error);
-      } else {
-        document.exitFullscreen();
-      }
+    if (!elem) return;
+
+    if (!document.fullscreenElement) {
+      elem.requestFullscreen().catch(console.error);
+    } else {
+      document.exitFullscreen().catch(console.error);
     }
   };
 
   const toggleTheme = () => {
-    setTheme(theme === 'dark' ? 'light' : 'dark');
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
 
   useEffect(() => {
-    if (terminalRef.current && !xtermRef.current) {
-      console.log('✅ Creating terminal instance...');
+    isMountedRef.current = true;
 
+    if (terminalRef.current && !xtermRef.current) {
       const term = new Terminal({
         theme: themes[theme],
         cursorBlink: true,
@@ -134,13 +166,13 @@ export default function TerminalTab() {
         fontFamily: 'Menlo, Monaco, "Courier New", monospace',
         lineHeight: 1.2,
         convertEol: true,
+        scrollback: 1500,
       });
       xtermRef.current = term;
 
       const fitAddon = new FitAddon();
       fitAddonRef.current = fitAddon;
       term.loadAddon(fitAddon);
-
       term.loadAddon(new WebLinksAddon());
 
       const searchAddon = new SearchAddon();
@@ -151,44 +183,52 @@ export default function TerminalTab() {
       fitAddon.fit();
       term.focus();
 
-      connectWebSocket()
+      connectWebSocket();
 
       const resizeObserver = new ResizeObserver(() => {
         try {
-          if (terminalRef.current && terminalRef.current.offsetHeight > 0) {
+          if (terminalRef.current?.offsetHeight) {
             fitAddon.fit();
           }
-        } catch (e) {
-          console.warn('Terminal resize error:', e);
+        } catch (error) {
+          console.warn('Terminal resize error', error);
         }
       });
-      resizeObserver.observe(terminalRef.current.parentElement);
+      const parentEl = terminalRef.current.parentElement;
+      if (parentEl) {
+        resizeObserver.observe(parentEl);
+      }
 
       const handleFullscreenChange = () => setIsFullscreen(!!document.fullscreenElement);
       document.addEventListener('fullscreenchange', handleFullscreenChange);
 
-      const handleKeyDown = (e) => {
-        if (e.ctrlKey && e.key === 'f') {
-          e.preventDefault();
-          setShowSearch(!showSearch);
+      const handleKeyDown = (event) => {
+        if (event.ctrlKey && event.key === 'f') {
+          event.preventDefault();
+          setShowSearch((prev) => !prev);
         }
       };
       document.addEventListener('keydown', handleKeyDown);
 
       return () => {
-        console.log('🧹 Cleanup triggered - React Strict Mode');
-        // Don't clean up during React Strict Mode double-render
-        // The terminal and WebSocket should stay alive
+        resizeObserver.disconnect();
+        document.removeEventListener('fullscreenchange', handleFullscreenChange);
+        document.removeEventListener('keydown', handleKeyDown);
       };
     }
-  }, []);
+
+    return () => {
+      isMountedRef.current = false;
+      cleanup();
+    };
+  }, [cleanup, connectWebSocket, theme, themes]);
 
   useEffect(() => {
     if (xtermRef.current && !xtermRef.current._isDisposed) {
       try {
         xtermRef.current.options.theme = themes[theme];
-      } catch (e) {
-        console.warn('Failed to update theme:', e);
+      } catch (error) {
+        console.warn('Failed to update terminal theme', error);
       }
     }
   }, [theme, themes]);
@@ -199,6 +239,12 @@ export default function TerminalTab() {
     }
   }, [searchQuery]);
 
+  useEffect(() => {
+    if (reconnectAttempt > 0 && reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
+      connectWebSocket();
+    }
+  }, [reconnectAttempt, connectWebSocket]);
+
   return (
     <div className="h-full flex flex-col bg-[#0a0f1e]">
       <div className="flex-none bg-slate-900/50 px-4 py-2 text-sm text-slate-300 border-b border-slate-700/50 flex items-center justify-between">
@@ -207,7 +253,7 @@ export default function TerminalTab() {
           <span>Live Terminal - {status}</span>
         </div>
         <div className="flex gap-2">
-          <button onClick={() => setShowSearch(!showSearch)} title="Search (Ctrl+F)" className="hover:text-white">
+          <button onClick={() => setShowSearch((prev) => !prev)} title="Search (Ctrl+F)" className="hover:text-white">
             <Search className="w-4 h-4" />
           </button>
           <button onClick={toggleTheme} title="Toggle Theme" className="hover:text-white">
@@ -216,8 +262,10 @@ export default function TerminalTab() {
           <button onClick={toggleFullscreen} title="Fullscreen" className="hover:text-white">
             {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
-          {status.includes('Failed') && (
-            <button onClick={connectWebSocket} className="text-red-400 hover:text-red-300 px-2">Reconnect</button>
+          {(status.includes('Failed') || status.includes('error')) && (
+            <button onClick={handleManualReconnect} className="text-red-400 hover:text-red-300 px-2" title="Reconnect terminal">
+              Reconnect
+            </button>
           )}
         </div>
       </div>
@@ -226,7 +274,7 @@ export default function TerminalTab() {
           <input
             type="text"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(event) => setSearchQuery(event.target.value)}
             placeholder="Search terminal..."
             className="w-full p-1 bg-slate-700 text-white rounded"
             autoFocus

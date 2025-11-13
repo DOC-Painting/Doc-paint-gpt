@@ -61,6 +61,7 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                     "switch_tab",
                     "open_tab",
                     "close_tab",
+                    "execute_js",
                 ],
                 "description": "The browser action to perform",
             },
@@ -100,6 +101,10 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                 "type": "integer",
                 "description": "Seconds to wait for 'wait' action",
             },
+            "js_code": {
+                "type": "string",
+                "description": "JavaScript code to execute for 'execute_js' action. Returns the result of the JS execution.",
+            },
         },
         "required": ["action"],
         "dependencies": {
@@ -118,6 +123,7 @@ class BrowserUseTool(BaseTool, Generic[Context]):
             "web_search": ["query"],
             "wait": ["seconds"],
             "extract_content": ["goal"],
+            "execute_js": ["js_code"],
         },
     }
 
@@ -130,7 +136,7 @@ class BrowserUseTool(BaseTool, Generic[Context]):
     # Context for generic functionality
     tool_context: Optional[Context] = Field(default=None, exclude=True)
 
-    llm: Optional[LLM] = Field(default_factory=LLM)
+    llm: Optional[LLM] = Field(default_factory=lambda: LLM(config_name="browser"))
 
     @field_validator("parameters", mode="before")
     def validate_parameters(cls, v: dict, info: ValidationInfo) -> dict:
@@ -199,6 +205,7 @@ class BrowserUseTool(BaseTool, Generic[Context]):
         goal: Optional[str] = None,
         keys: Optional[str] = None,
         seconds: Optional[int] = None,
+        js_code: Optional[str] = None,
         **kwargs,
     ) -> ToolResult:
         """
@@ -257,13 +264,26 @@ class BrowserUseTool(BaseTool, Generic[Context]):
                     search_response = await self.web_search_tool.execute(
                         query=query, fetch_content=True, num_results=1
                     )
-                    # Navigate to the first search result
+                    if not search_response.results:
+                        return search_response
+
+                    # Navigate to the first search result to keep browser state aligned
                     first_search_result = search_response.results[0]
                     url_to_navigate = first_search_result.url
 
                     page = await context.get_current_page()
                     await page.goto(url_to_navigate)
                     await page.wait_for_load_state()
+
+                    state_result = await self.get_current_state(context)
+                    if not state_result.error and state_result.output:
+                        try:
+                            search_response.browser_state = json.loads(state_result.output)
+                        except (TypeError, ValueError):
+                            search_response.browser_state = {
+                                "raw": state_result.output
+                            }
+                        search_response.screenshot_b64 = state_result.base64_image
 
                     return search_response
 
@@ -469,6 +489,20 @@ Page content:
                     seconds_to_wait = seconds if seconds is not None else 3
                     await asyncio.sleep(seconds_to_wait)
                     return ToolResult(output=f"Waited for {seconds_to_wait} seconds")
+
+                elif action == "execute_js":
+                    if not js_code:
+                        return ToolResult(
+                            error="JavaScript code is required for 'execute_js' action"
+                        )
+                    page = await context.get_current_page()
+                    try:
+                        result = await page.evaluate(js_code)
+                        return ToolResult(
+                            output=f"JavaScript executed successfully. Result: {result}"
+                        )
+                    except Exception as e:
+                        return ToolResult(error=f"JavaScript execution failed: {str(e)}")
 
                 else:
                     return ToolResult(error=f"Unknown action: {action}")

@@ -16,6 +16,8 @@ export function useAgentStream(prompt, setMessages) {
     build: []
   });
   const [fileTree, setFileTree] = useState([]);
+  const [evidenceTimeline, setEvidenceTimeline] = useState([]);
+  const [evidenceCount, setEvidenceCount] = useState(0);
   
   // Icon mapping for action types
   const getStepIcon = (text) => {
@@ -33,7 +35,7 @@ export function useAgentStream(prompt, setMessages) {
   useEffect(() => {
     const fetchVncUrl = async () => {
       try {
-        const response = await fetch('http://localhost:8000/api/browser/vnc-url');
+        const response = await fetch('http://localhost:8002/api/browser/vnc-url');
         const data = await response.json();
         if (data.vnc_url) {
           console.log('📺 VNC URL fetched:', data.vnc_url);
@@ -58,14 +60,14 @@ export function useAgentStream(prompt, setMessages) {
     // Reset state for new prompt
     setPlanSteps([]);
     setCurrentFile(null);
-    setVncUrl(null);
+    // DON'T reset vncUrl - VNC server is always running in sandbox
     // setTerminalOutput(''); // <-- REMOVED
     setCurrentView('terminal'); // Start on the terminal tab
     setPhase('design');
     setApprovalRequired(null);
     setFileTree([]);
 
-    const url = `http://localhost:8000/api/agent-stream?prompt=${encodeURIComponent(prompt)}`;
+    const url = `http://localhost:8002/api/agent-stream?prompt=${encodeURIComponent(prompt)}`;
     console.log('📡 Creating EventSource:', url);
     
     const evtSource = new EventSource(url);
@@ -186,6 +188,27 @@ export function useAgentStream(prompt, setMessages) {
           setPhase('error');
           evtSource.close();
           break;
+          
+        case 'evidence_collected':
+          // Update evidence timeline for UI display
+          setEvidenceTimeline(prev => [...prev, {
+            evidence_type: data.evidence_type,
+            citation_key: data.citation_key,
+            domain: data.domain,
+            quality_score: data.quality_score,
+            timestamp: new Date().toISOString()
+          }]);
+          
+          // Update evidence count
+          setEvidenceCount(prev => prev + 1);
+          
+          // Also add to messages for chat visibility
+          setMessages(prev => [...prev, {
+            agent: 'System',
+            content: `📚 Evidence collected: ${data.evidence_type} from ${data.domain} (Quality: ${(data.quality_score * 100).toFixed(1)}%)`,
+            phase: 'research'
+          }]);
+          break;
       }
     };
     
@@ -217,7 +240,7 @@ export function useAgentStream(prompt, setMessages) {
       }));
       
       try {
-        await fetch('http://localhost:8000/api/agent/approve', {
+        await fetch('http://localhost:8002/api/agent/approve', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -237,7 +260,7 @@ export function useAgentStream(prompt, setMessages) {
   const handleReject = async () => {
     if (approvalRequired) {
       try {
-        await fetch('http://localhost:8000/api/agent/approve', {
+        await fetch('http://localhost:8002/api/agent/approve', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -258,16 +281,18 @@ export function useAgentStream(prompt, setMessages) {
     }
   };
 
-  return { 
-    planSteps, 
-    currentFile, 
-    vncUrl, 
+  return {
+    planSteps,
+    currentFile,
+    vncUrl,
     // terminalOutput, // <-- REMOVED
-    currentView, 
+    currentView,
     phase,
     approvalRequired,
     approvedDocuments,
     fileTree,
+    evidenceTimeline,
+    evidenceCount,
     handleApprove,
     handleReject
   };

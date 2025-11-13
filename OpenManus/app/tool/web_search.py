@@ -1,4 +1,5 @@
 import asyncio
+import json
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -50,6 +51,14 @@ class SearchMetadata(BaseModel):
     country: str = Field(description="Country code used for the search")
 
 
+class SearchPromptSuggestion(BaseModel):
+    """Represents a suggested search prompt awaiting user approval."""
+
+    topic: str = Field(description="Focus area the prompt targets")
+    prompt: str = Field(description="Exact query string the tool will execute once approved")
+    rationale: str = Field(description="Why this prompt is recommended")
+
+
 class SearchResponse(ToolResult):
     """Structured response from the web search tool, inheriting ToolResult."""
 
@@ -60,11 +69,36 @@ class SearchResponse(ToolResult):
     metadata: Optional[SearchMetadata] = Field(
         default=None, description="Metadata about the search"
     )
+    browser_state: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Browser state snapshot captured after navigating to a search result",
+    )
+    screenshot_b64: Optional[str] = Field(
+        default=None,
+        description="Base64 screenshot captured via Chrome DevTools after navigation",
+    )
+    suggested_prompts: Optional[List[SearchPromptSuggestion]] = Field(
+        default=None,
+        description="Candidate prompts for user approval before executing a real search",
+    )
 
     @model_validator(mode="after")
     def populate_output(self) -> "SearchResponse":
         """Populate output or error fields based on search results."""
         if self.error:
+            return self
+
+        if self.suggested_prompts:
+            lines = ["Proposed search prompts for approval:"]
+            for idx, suggestion in enumerate(self.suggested_prompts, start=1):
+                lines.extend(
+                    [
+                        f"\n{idx}. {suggestion.topic}",
+                        f"   Prompt: {suggestion.prompt}",
+                        f"   Rationale: {suggestion.rationale}",
+                    ]
+                )
+            self.output = "\n".join(lines)
             return self
 
         result_text = [f"Search results for '{self.query}':"]
@@ -98,6 +132,22 @@ class SearchResponse(ToolResult):
                     f"- Country: {self.metadata.country}",
                 ]
             )
+
+        if self.browser_state:
+            summary = {
+                "url": self.browser_state.get("url"),
+                "title": self.browser_state.get("title"),
+            }
+            result_text.extend(
+                [
+                    "\nBrowser Context:",
+                    f"- Navigated URL: {summary.get('url') or 'unknown'}",
+                    f"- Page Title: {summary.get('title') or 'unknown'}",
+                ]
+            )
+
+        if self.screenshot_b64:
+            result_text.append("- Screenshot captured (base64 available in response)")
 
         self.output = "\n".join(result_text)
         return self
@@ -163,9 +213,15 @@ class WebSearch(BaseTool):
     parameters: dict = {
         "type": "object",
         "properties": {
+            "mode": {
+                "type": "string",
+                "enum": ["execute", "draft"],
+                "default": "execute",
+                "description": "When set to 'draft', returns proposed prompts for approval instead of executing a search.",
+            },
             "query": {
                 "type": "string",
-                "description": "(required) The search query to submit to the search engine.",
+                "description": "The search query to submit to the search engine when mode='execute'.",
             },
             "num_results": {
                 "type": "integer",
@@ -187,8 +243,13 @@ class WebSearch(BaseTool):
                 "description": "(optional) Whether to fetch full content from result pages. Default is false.",
                 "default": False,
             },
+            "focus_topics": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "(optional) Topics used to generate search prompt suggestions when mode='draft'.",
+            },
         },
-        "required": ["query"],
+        "required": [],
     }
     _search_engine: dict[str, WebSearchEngine] = {
         "google": GoogleSearchEngine(),
@@ -200,11 +261,13 @@ class WebSearch(BaseTool):
 
     async def execute(
         self,
-        query: str,
+        query: Optional[str] = None,
         num_results: int = 5,
         lang: Optional[str] = None,
         country: Optional[str] = None,
         fetch_content: bool = False,
+        mode: str = "execute",
+        focus_topics: Optional[List[str]] = None,
     ) -> SearchResponse:
         """
         Execute a Web search and return detailed search results.
@@ -215,10 +278,27 @@ class WebSearch(BaseTool):
             lang: Language code for search results (default from config)
             country: Country code for search results (default from config)
             fetch_content: Whether to fetch content from result pages (default: False)
+            mode: 'execute' to run the search immediately, 'draft' to generate prompts for approval
+            focus_topics: Optional topics to guide prompt generation in draft mode
 
         Returns:
             A structured response containing search results and metadata
         """
+        mode = (mode or "execute").lower()
+
+        if mode not in {"execute", "draft"}:
+            return SearchResponse(
+                query=query or "",
+                error=f"Unsupported mode '{mode}'. Use 'execute' or 'draft'.",
+            )
+
+        if mode == "draft":
+            suggestions = self._build_prompt_suggestions(focus_topics, query)
+            return SearchResponse(
+                query=query or "",
+                suggested_prompts=suggestions,
+            )
+
         # Get settings from config
         retry_delay = (
             getattr(config.search_config, "retry_delay", 60)
@@ -232,6 +312,12 @@ class WebSearch(BaseTool):
         )
 
         # Use config values for lang and country if not specified
+        if not query:
+            return SearchResponse(
+                query="",
+                error="Parameter 'query' is required when mode='execute'",
+            )
+
         if lang is None:
             lang = (
                 getattr(config.search_config, "lang", "en")
@@ -283,8 +369,7 @@ class WebSearch(BaseTool):
         # Return an error response
         return SearchResponse(
             query=query,
-            error="All search engines failed to return results after multiple retries.",
-            results=[],
+            error=f"All search engines failed after {max_retries + 1} attempts",
         )
 
     async def _try_all_engines(

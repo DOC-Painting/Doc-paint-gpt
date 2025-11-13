@@ -43,7 +43,8 @@ x11vnc -display $DISPLAY \
     -nopw \
     -quiet \
     -bg \
-    -xkb
+    -xkb \
+    -threads
 
 echo "✅ VNC server started on port $VNC_PORT"
 
@@ -101,6 +102,7 @@ echo "✅ Found Chromium: $CHROMIUM_BIN"
 # Launch Chromium with:
 # - Remote debugging for browser-use to connect
 # - No sandbox (required in Docker)
+# - Window positioned at top-left (0,0) to maximize viewable area
 # TODO: Add Rango extension loading later: --load-extension=/workspace/extensions/rango
 $CHROMIUM_BIN \
     --remote-debugging-port=9222 \
@@ -109,6 +111,7 @@ $CHROMIUM_BIN \
     --disable-dev-shm-usage \
     --disable-blink-features=AutomationControlled \
     --window-size=${VIEWPORT_WIDTH},${VIEWPORT_HEIGHT} \
+    --window-position=0,0 \
     --user-data-dir=/workspace/chrome-data \
     --no-first-run \
     --no-default-browser-check \

@@ -1,0 +1,53 @@
+version: '3.8'
+
+services:
+  manus-sandbox:
+    image: manus-unified-sandbox:latest
+    container_name: manus-sandbox
+    restart: unless-stopped
+    runtime: nvidia
+    
+    ports:
+      - "5900:5900"   # VNC (internal - FastAPI connects to this)
+      - "9222:19222"  # Chrome DevTools Protocol (host:9222 → container:19222 → Chrome:9222)
+      - "8000-8100:8000-8100"  # Dev servers
+      # Note: WebSocket VNC bridge handled by FastAPI on port 8002
+    
+    volumes:
+      # Persistent workspace
+      - manus-workspace:/workspace
+    
+    environment:
+      - DISPLAY=:99
+      - VIEWPORT_WIDTH=1280
+      - VIEWPORT_HEIGHT=720
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=all
+      - PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+    
+    # Resource limits (optional)
+    deploy:
+      resources:
+        limits:
+          cpus: '4'
+          memory: 4G
+        reservations:
+          cpus: '2'
+          memory: 2G
+
+  sequential-thinking:
+    image: mcp/sequentialthinking:latest
+    container_name: manus-sequential-thinking
+    restart: unless-stopped
+    stdin_open: true
+    tty: true
+    networks:
+      - manus-network
+
+networks:
+  manus-network:
+    driver: bridge
+
+volumes:
+  manus-workspace:
+    name: manus-workspace

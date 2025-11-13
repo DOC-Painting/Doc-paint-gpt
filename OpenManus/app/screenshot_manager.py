@@ -10,8 +10,10 @@ from typing import Optional, Dict, Any
 import asyncio
 from ollama import AsyncClient
 
+from app.config import WORKSPACE_ROOT
+
 # Screenshot storage configuration
-SCREENSHOT_DIR = "/workspace/screenshots"
+SCREENSHOT_DIR = WORKSPACE_ROOT / "screenshots"
 SCREENSHOT_PREFIX = "webpage"
 
 class ScreenshotManager:
@@ -24,7 +26,7 @@ class ScreenshotManager:
     
     def _ensure_screenshot_dir(self):
         """Create screenshot directory if it doesn't exist"""
-        os.makedirs(SCREENSHOT_DIR, exist_ok=True)
+        SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
     
     def generate_screenshot_path(self, suffix: str = "") -> str:
         """
@@ -42,7 +44,7 @@ class ScreenshotManager:
         if suffix:
             filename += f"_{suffix}"
         filename += ".png"
-        return os.path.join(SCREENSHOT_DIR, filename)
+        return str(SCREENSHOT_DIR / filename)
     
     async def save_screenshot(self, 
                             image_data: bytes, 

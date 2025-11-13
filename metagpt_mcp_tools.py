@@ -175,7 +175,11 @@ class FileEditorAction(Action):
         old_str: Optional[str] = None,
         new_str: Optional[str] = None,
         insert_line: Optional[int] = None,
-        view_range: Optional[list] = None
+        view_range: Optional[list] = None,
+        fim_prefix: Optional[str] = None,
+        fim_suffix: Optional[str] = None,
+        fim_max_tokens: Optional[int] = None,
+        fim_temperature: Optional[float] = None,
     ) -> str:
         """
         Edit files using str_replace_editor
@@ -209,6 +213,14 @@ class FileEditorAction(Action):
                 params["insert_line"] = insert_line
             if view_range is not None:
                 params["view_range"] = view_range
+            if fim_prefix is not None:
+                params["fim_prefix"] = fim_prefix
+            if fim_suffix is not None:
+                params["fim_suffix"] = fim_suffix
+            if fim_max_tokens is not None:
+                params["fim_max_tokens"] = fim_max_tokens
+            if fim_temperature is not None:
+                params["fim_temperature"] = fim_temperature
             
             # Find the editor tool
             editor_tool = None

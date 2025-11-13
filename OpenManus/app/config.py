@@ -125,6 +125,15 @@ class DaytonaSettings(BaseModel):
     )
 
 
+class BrowserUseSettings(BaseModel):
+    api_key: Optional[str] = Field(
+        default=None, description="API key for BrowserUse cloud/service usage"
+    )
+    api_base_url: Optional[str] = Field(
+        default=None, description="BrowserUse API base URL"
+    )
+
+
 class MCPServerConfig(BaseModel):
     """Configuration for a single MCP server"""
 
@@ -189,6 +198,9 @@ class AppConfig(BaseModel):
     )
     daytona_config: Optional[DaytonaSettings] = Field(
         None, description="Daytona configuration"
+    )
+    browser_use_config: Optional[BrowserUseSettings] = Field(
+        None, description="BrowserUse service configuration"
     )
 
     class Config:
@@ -297,6 +309,11 @@ class Config:
         else:
             daytona_settings = DaytonaSettings()
 
+        browser_use_config = raw_config.get("browser_use", {})
+        browser_use_settings = None
+        if browser_use_config:
+            browser_use_settings = BrowserUseSettings(**browser_use_config)
+
         mcp_config = raw_config.get("mcp", {})
         mcp_settings = None
         if mcp_config:
@@ -325,6 +342,7 @@ class Config:
             "mcp_config": mcp_settings,
             "run_flow_config": run_flow_settings,
             "daytona_config": daytona_settings,
+            "browser_use_config": browser_use_settings,
         }
 
         self._config = AppConfig(**config_dict)
@@ -344,6 +362,10 @@ class Config:
     @property
     def browser_config(self) -> Optional[BrowserSettings]:
         return self._config.browser_config
+
+    @property
+    def browser_use(self) -> Optional[BrowserUseSettings]:
+        return self._config.browser_use_config
 
     @property
     def search_config(self) -> Optional[SearchSettings]:

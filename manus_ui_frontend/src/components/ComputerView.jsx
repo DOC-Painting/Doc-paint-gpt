@@ -4,14 +4,16 @@ import EditorTab from './EditorTab';
 import TerminalTab from './TerminalTab';
 import BrowserTab from './BrowserTab';
 
-export default function ComputerView({ file, vncUrl, agentView }) {
+export default function ComputerView({ file, vncUrl, agentView, conversationView }) {
   const [activeTab, setActiveTab] = useState('editor');
 
   useEffect(() => {
-    if (agentView) {
+    if (conversationView) {
+      setActiveTab(conversationView);
+    } else if (agentView) {
       setActiveTab(agentView);
     }
-  }, [agentView]);
+  }, [agentView, conversationView]);
 
   const TabButton = ({ name, view, icon: Icon }) => (
     <button

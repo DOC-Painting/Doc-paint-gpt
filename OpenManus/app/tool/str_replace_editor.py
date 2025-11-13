@@ -6,6 +6,7 @@ from typing import Any, DefaultDict, List, Literal, Optional, get_args
 
 from app.config import config
 from app.exceptions import ToolError
+from app.llm import LLM
 from app.tool import BaseTool
 from app.tool.base import CLIResult, ToolResult
 from app.tool.file_operators import (
@@ -22,6 +23,7 @@ Command = Literal[
     "str_replace",
     "insert",
     "undo_edit",
+    "fim_replace",
 ]
 
 # Constants
@@ -66,8 +68,8 @@ class StrReplaceEditor(BaseTool):
         "type": "object",
         "properties": {
             "command": {
-                "description": "The commands to run. Allowed options are: `view`, `create`, `str_replace`, `insert`, `undo_edit`.",
-                "enum": ["view", "create", "str_replace", "insert", "undo_edit"],
+                "description": "The commands to run. Allowed options are: `view`, `create`, `str_replace`, `insert`, `undo_edit`, `fim_replace`.",
+                "enum": ["view", "create", "str_replace", "insert", "undo_edit", "fim_replace"],
                 "type": "string",
             },
             "path": {
@@ -95,6 +97,22 @@ class StrReplaceEditor(BaseTool):
                 "items": {"type": "integer"},
                 "type": "array",
             },
+            "fim_prefix": {
+                "description": "Prefix text to supply to the FIM completion when using the `fim_replace` command.",
+                "type": "string",
+            },
+            "fim_suffix": {
+                "description": "Suffix text to supply to the FIM completion when using the `fim_replace` command.",
+                "type": "string",
+            },
+            "fim_max_tokens": {
+                "description": "Optional max tokens override for FIM completion (default 512).",
+                "type": "integer",
+            },
+            "fim_temperature": {
+                "description": "Optional temperature override for FIM completion (default editor temperature).",
+                "type": "number",
+            },
         },
         "required": ["command", "path"],
     }
@@ -121,6 +139,10 @@ class StrReplaceEditor(BaseTool):
         old_str: str | None = None,
         new_str: str | None = None,
         insert_line: int | None = None,
+        fim_prefix: str | None = None,
+        fim_suffix: str | None = None,
+        fim_max_tokens: int | None = None,
+        fim_temperature: float | None = None,
         **kwargs: Any,
     ) -> str:
         """Execute a file operation command."""
@@ -155,6 +177,19 @@ class StrReplaceEditor(BaseTool):
             result = await self.insert(path, insert_line, new_str, operator)
         elif command == "undo_edit":
             result = await self.undo_edit(path, operator)
+        elif command == "fim_replace":
+            if fim_prefix is None or fim_suffix is None:
+                raise ToolError(
+                    "Parameters `fim_prefix` and `fim_suffix` are required for command: fim_replace"
+                )
+            result = await self.fim_replace(
+                path,
+                fim_prefix,
+                fim_suffix,
+                operator,
+                max_tokens=fim_max_tokens,
+                temperature=fim_temperature,
+            )
         else:
             # This should be caught by type checking, but we include it for safety
             raise ToolError(
@@ -398,12 +433,58 @@ class StrReplaceEditor(BaseTool):
         if not self._file_history[path]:
             raise ToolError(f"No edit history found for {path}.")
 
-        old_text = self._file_history[path].pop()
-        await operator.write_file(path, old_text)
+        previous_content = self._file_history[path].pop()
+        await operator.write_file(path, previous_content)
 
-        return CLIResult(
-            output=f"Last edit to {path} undone successfully. {self._make_output(old_text, str(path))}"
+        return CLIResult(output=f"Reverted last edit at: {path}")
+
+    async def fim_replace(
+        self,
+        path: PathLike,
+        fim_prefix: str,
+        fim_suffix: str,
+        operator: FileOperator,
+        *,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+    ) -> CLIResult:
+        """Generate code between prefix and suffix using the editor LLM FIM capability."""
+
+        file_content = (await operator.read_file(path)).expandtabs()
+
+        prefix_index = file_content.find(fim_prefix)
+        if prefix_index == -1:
+            raise ToolError("`fim_prefix` not found in target file.")
+
+        suffix_index = file_content.find(fim_suffix, prefix_index + len(fim_prefix))
+        if suffix_index == -1:
+            raise ToolError("`fim_suffix` not found in target file after the prefix.")
+
+        llm = LLM(config_name="editor")
+        generated = await llm.complete(
+            prompt=fim_prefix,
+            suffix=fim_suffix,
+            max_tokens=max_tokens or 512,
+            temperature=temperature,
         )
+
+        # Replace middle section with generated code
+        before = file_content[: prefix_index + len(fim_prefix)]
+        after = file_content[suffix_index:]
+        new_file_content = before + generated + after
+
+        await operator.write_file(path, new_file_content)
+        self._file_history[path].append(file_content)
+
+        # Prepare snippet
+        snippet_lines = generated.splitlines()
+        snippet = "\n".join(snippet_lines)
+        success_msg = (
+            f"The file {path} has been edited using FIM. Generated middle section:\n"
+            f"{snippet}\nReview the changes and adjust if necessary."
+        )
+
+        return CLIResult(output=success_msg)
 
     def _make_output(
         self,

@@ -33,7 +33,7 @@ for arg in "$@"; do
             echo "  2. Redis (port 6379)"
             echo "  3. Docker (for sandbox)"
             echo "  4. Browser Container (VNC: 6080, DevTools: 9222)"
-            echo "  5. Backend API (port 8000)"
+            echo "  5. Backend API (port 8002)"
             echo "  6. Frontend UI (port 5173)"
             exit 0
             ;;
@@ -83,18 +83,22 @@ if [ "$SKIP_CLEANUP" = false ]; then
     pkill -9 -f "npm run dev" 2>/dev/null || true
     pkill -9 -f "node.*vite" 2>/dev/null || true
     
-    # 3. Stop browser Docker container
-    echo -e "${YELLOW}→ Stopping browser container...${NC}"
-    docker stop manus-browser 2>/dev/null || true
-    docker rm manus-browser 2>/dev/null || true
+    # 3. Stop unified sandbox Docker container
+    echo -e "${YELLOW}→ Stopping unified sandbox container...${NC}"
+    docker stop manus-sandbox 2>/dev/null || true
+    docker rm manus-sandbox 2>/dev/null || true
     
     # 4. Kill processes on key ports (force)
     echo -e "${YELLOW}→ Killing processes on ports...${NC}"
-    for port in 8000 5173 7474 7687 7475 6379 5900 6080 9222; do
+    for port in 8002 5173 7474 7687 7475 6379 5900 6080 9222; do
         pid=$(lsof -ti:$port 2>/dev/null || true)
         if [ ! -z "$pid" ]; then
             echo -e "  Port $port (PID: $pid)"
             kill -9 $pid 2>/dev/null || true
+        fi
+        # Extra aggressive cleanup for Chrome ports
+        if [ "$port" = "9222" ] || [ "$port" = "6080" ] || [ "$port" = "5900" ]; then
+            sudo fuser -k ${port}/tcp 2>/dev/null || true
         fi
     done
     
@@ -194,95 +198,58 @@ else
 fi
 echo ""
 
-# 5. Start Browser Docker Container (if not running)
-echo -e "${YELLOW}Starting Browser Container...${NC}"
-BROWSER_CONTAINER_NAME="manus-browser"
-BROWSER_IMAGE_NAME="manus-browser:latest"
+# 5. Start Unified Sandbox Container (browser-use + VNC + terminal)
+echo -e "${YELLOW}Starting Unified Sandbox...${NC}"
+SANDBOX_CONTAINER_NAME="manus-sandbox"
+SANDBOX_IMAGE_NAME="manus-unified-sandbox:latest"
 
-# Check if browser image exists, build if not
-if ! docker images | grep -q "$BROWSER_IMAGE_NAME"; then
-    echo -e "${YELLOW}  Building browser image (first time only)...${NC}"
+# Check if sandbox image exists, build if not
+if ! docker images | grep -q "$SANDBOX_IMAGE_NAME"; then
+    echo -e "${YELLOW}  Building unified sandbox image (first time only)...${NC}"
     cd OpenManus
-    docker build -f Dockerfile.browser -t $BROWSER_IMAGE_NAME . || {
-        echo -e "${RED}❌ Failed to build browser image${NC}"
+    ./build_unified_sandbox.sh || {
+        echo -e "${RED}❌ Failed to build sandbox image${NC}"
         cd ..
+        exit 1
     }
     cd ..
-    echo -e "${GREEN}  ✅ Browser image built${NC}"
+    echo -e "${GREEN}  ✅ Unified sandbox image built${NC}"
 fi
 
-# Stop existing browser container if running
-if docker ps -a | grep -q "$BROWSER_CONTAINER_NAME"; then
-    echo -e "${YELLOW}  Stopping existing browser container...${NC}"
-    docker stop $BROWSER_CONTAINER_NAME 2>/dev/null || true
-    docker rm $BROWSER_CONTAINER_NAME 2>/dev/null || true
+# Stop existing sandbox container if running
+if docker ps -a | grep -q "$SANDBOX_CONTAINER_NAME"; then
+    echo -e "${YELLOW}  Stopping existing sandbox container...${NC}"
+    docker stop $SANDBOX_CONTAINER_NAME 2>/dev/null || true
+    docker rm $SANDBOX_CONTAINER_NAME 2>/dev/null || true
 fi
 
-# Start browser container with VNC
-echo -e "${YELLOW}  Starting browser with VNC...${NC}"
-docker run -d \
-    --name $BROWSER_CONTAINER_NAME \
-    --init \
-    --ipc=host \
-    --cap-add=SYS_ADMIN \
-    -p 5900:5900 \
-    -p 6080:6080 \
-    -p 9222:9222 \
-    -v "$(pwd)/workspace:/workspace" \
-    -e DISPLAY=:99 \
-    -e VIEWPORT_WIDTH=1280 \
-    -e VIEWPORT_HEIGHT=720 \
-    $BROWSER_IMAGE_NAME
-
-# Wait for VNC to be ready
-echo -e "${YELLOW}  Waiting for VNC server...${NC}"
-for i in {1..15}; do
-    sleep 1
-    if docker exec $BROWSER_CONTAINER_NAME pgrep -x websockify > /dev/null 2>&1; then
-        echo -e "${GREEN}✅ Browser container started${NC}"
-        echo -e "${GREEN}  📺 VNC: ws://localhost:6080${NC}"
-        echo -e "${GREEN}  🔧 DevTools: http://localhost:9222${NC}"
-        break
-    fi
-    if [ $i -eq 15 ]; then
-        echo -e "${YELLOW}  ⚠️  VNC may still be starting - check manually${NC}"
-        echo -e "${YELLOW}     docker logs $BROWSER_CONTAINER_NAME${NC}"
-    fi
-done
-echo ""
-
-# 6. Start Backend API Server (in conda environment)
-echo -e "${YELLOW}Starting Backend API Server...${NC}"
+# Start unified sandbox using docker-compose (PRIORITY: Get 9222 ready first!)
+echo -e "${YELLOW}  Starting unified sandbox with docker-compose...${NC}"
 cd OpenManus
-# Create a wrapper script to run in conda env
-cat > /tmp/start_api.sh << 'EOF'
-#!/bin/bash
-eval "$(conda shell.bash hook)"
-conda activate metagpt
-exec python -m app.api_server
-EOF
-chmod +x /tmp/start_api.sh
-nohup /tmp/start_api.sh > ../logs/api_server.log 2>&1 &
-API_PID=$!
+docker-compose -f docker-compose.unified.yml up -d
 cd ..
+echo -e "${GREEN}  ✅ Sandbox container launched${NC}"
 
-# Wait for API server to start (with retries)
-echo -e "${YELLOW}Waiting for API server to be ready...${NC}"
-for i in {1..10}; do
+# PRIORITY: Wait for Chrome DevTools (port 9222) to be ready FIRST
+echo -e "${YELLOW}  ⏳ Waiting for Chrome DevTools (port 9222) - PRIORITY${NC}"
+for i in {1..30}; do
     sleep 1
-    if curl -s http://localhost:8000/health > /dev/null 2>&1; then
-        echo -e "${GREEN}✅ Backend API started on port 8000 (PID: $API_PID)${NC}"
+    if curl -s http://localhost:9222/json/version > /dev/null 2>&1; then
+        echo -e "${GREEN}  ✅ Chrome DevTools READY on port 9222!${NC}"
+        echo -e "${GREEN}     📺 VNC: ws://localhost:6080${NC}"
+        echo -e "${GREEN}     🔧 DevTools: http://localhost:9222${NC}"
         break
     fi
-    if [ $i -eq 10 ]; then
-        echo -e "${RED}❌ Backend API failed to start after 10 seconds${NC}"
-        echo -e "${YELLOW}   Check logs: tail -f logs/api_server.log${NC}"
-        echo -e "${YELLOW}   Server may still be starting - check manually${NC}"
+    if [ $i -eq 30 ]; then
+        echo -e "${RED}  ❌ Chrome DevTools failed to start${NC}"
+        echo -e "${YELLOW}     Check logs: docker logs manus-sandbox${NC}"
+        exit 1
     fi
+    echo -ne "  ⏳ Waiting for Chrome... (${i}/30)\r"
 done
 echo ""
 
-# 6. Start Frontend UI
+# 6. Start Frontend UI (gives backend port time to clear)
 echo -e "${YELLOW}Starting Frontend UI...${NC}"
 cd manus_ui_frontend
 
@@ -308,16 +275,65 @@ else
 fi
 echo ""
 
-# 7. Service summary
+# 7. Start Backend API Server (after frontend, port 8002 has time to clear)
+echo -e "${YELLOW}Starting Backend API Server...${NC}"
+
+# Wait for port 8002 to be completely free
+echo -e "${YELLOW}  Waiting for port 8002 to be available...${NC}"
+for i in {1..10}; do
+    if ! lsof -ti:8002 > /dev/null 2>&1; then
+        echo -e "${GREEN}  ✅ Port 8002 is free${NC}"
+        break
+    fi
+    if [ $i -eq 10 ]; then
+        echo -e "${RED}  ❌ Port 8002 still in use, forcing cleanup...${NC}"
+        sudo fuser -k 8002/tcp 2>/dev/null || true
+        sleep 2
+    fi
+    sleep 1
+done
+
+cd OpenManus
+# Create a wrapper script to run in conda env
+cat > /tmp/start_api.sh << 'EOF'
+#!/bin/bash
+eval "$(conda shell.bash hook)"
+conda activate metagpt
+exec python -m app.api_server
+EOF
+chmod +x /tmp/start_api.sh
+nohup /tmp/start_api.sh > ../logs/api_server.log 2>&1 &
+API_PID=$!
+cd ..
+
+# Wait for API server to start (with retries)
+echo -e "${YELLOW}Waiting for API server to be ready...${NC}"
+for i in {1..10}; do
+    sleep 1
+    if curl -s http://localhost:8002/health > /dev/null 2>&1; then
+        echo -e "${GREEN}✅ Backend API started on port 8002 (PID: $API_PID)${NC}"
+        break
+    fi
+    if [ $i -eq 10 ]; then
+        echo -e "${RED}❌ Backend API failed to start after 10 seconds${NC}"
+        echo -e "${YELLOW}   Check logs: tail -f logs/api_server.log${NC}"
+        echo -e "${YELLOW}   Server may still be starting - check manually${NC}"
+    fi
+done
+echo ""
+
+# 8. Service summary
 echo "=================================================="
 echo -e "${GREEN}  ✅ Manus AI System Ready!${NC}"
 echo "=================================================="
 echo ""
-echo "  🌐 Frontend UI:    http://localhost:5173"
-echo "  🔌 Backend API:    http://localhost:8000"
-echo "  📊 Neo4j Browser:  http://localhost:7475"
-echo "  🔍 Redis:          localhost:6379"
-echo "  🤖 Ollama:         http://localhost:11434"
+echo "  🔧 Chrome DevTools: http://localhost:9222  (PRIORITY - Ready!)"
+echo "  🌐 Frontend UI:     http://localhost:5173"
+echo "  🔌 Backend API:     http://localhost:8002"
+echo "  📺 VNC WebSocket:   ws://localhost:6080"
+echo "  📊 Neo4j Browser:   http://localhost:7475"
+echo "  🔍 Redis:           localhost:6379"
+echo "  🤖 Ollama:          http://localhost:11434"
 echo ""
 echo "  📝 Logs:"
 echo "     Backend:  tail -f logs/api_server.log"

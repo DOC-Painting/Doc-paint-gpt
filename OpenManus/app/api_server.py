@@ -16,6 +16,7 @@ import sys
 import os
 import io
 import tarfile  # Added for writing files to Docker
+import uuid
 from pathlib import Path
 from typing import AsyncGenerator
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, HTTPException, Request
@@ -36,6 +37,14 @@ from app.browser_service import get_browser_service
 project_root = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(project_root))
 
+from app.telemetry.trace import (
+    HEADER_NAME as TRACE_HEADER_NAME,
+    get_trace_id_from_request,
+    set_trace_context,
+    clear_trace_context,
+)
+
+
 app = FastAPI(title="Manus AI Production API")
 
 # Enable CORS
@@ -47,6 +56,79 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Include browser proxy router
+from app.api.browser_proxy import router as browser_proxy_router
+app.include_router(browser_proxy_router, prefix="/api", tags=["browser"])
+
+# Include conversational chat router
+from app.api.conversational_chat import router as chat_router
+app.include_router(chat_router, prefix="/api", tags=["chat"])
+
+# Include research chat router
+from app.api.research_chat import router as research_chat_router
+app.include_router(research_chat_router, prefix="/api", tags=["research"])
+
+# Include Manus streaming chat router
+from app.api.manus_streaming_chat import router as manus_streaming_router
+app.include_router(manus_streaming_router, prefix="/api", tags=["manus"])
+
+# Include simple research chat router
+from app.api.simple_research_chat import router as simple_research_chat_router
+app.include_router(simple_research_chat_router, prefix="/api", tags=["simple-research"])
+
+# Include MetaGPT chat endpoints
+from app.api.metagpt_chat_endpoints import router as metagpt_chat_router
+app.include_router(metagpt_chat_router, prefix="/api", tags=["metagpt"])
+
+# Include all proxy endpoints for model tool discovery
+from app.api.chat_router import router as chat_list_router
+from app.api.system_prompt import router as system_prompt_router
+from app.api.browser_use_api import router as browser_use_router
+from app.api.web_chromedev_tools import router as cdp_tools_router
+from app.api.terminal_api import router as terminal_api_router
+from app.api.code_api import router as code_api_router
+from app.api.sequential_thinking_api import router as sequential_thinking_router
+from app.api.browser_state import router as browser_state_router
+
+app.include_router(chat_list_router, tags=["proxy"])
+app.include_router(system_prompt_router, tags=["proxy"])
+app.include_router(browser_use_router, tags=["proxy"])
+app.include_router(cdp_tools_router, tags=["proxy"])
+app.include_router(terminal_api_router, tags=["proxy"])
+app.include_router(code_api_router, tags=["proxy"])
+app.include_router(sequential_thinking_router, tags=["proxy"])
+app.include_router(browser_state_router, prefix="/api", tags=["proxy"])
+
+# Include discovery research router
+from app.api.discovery_research_api import router as discovery_research_router
+app.include_router(discovery_research_router, prefix="/api", tags=["discovery"])
+
+# Include Graphiti router
+from app.api.graphiti_api import router as graphiti_router
+app.include_router(graphiti_router, prefix="/api/graphiti", tags=["graphiti"])
+
+
+@app.middleware("http")
+async def trace_id_middleware(request: Request, call_next):
+    # Compute or extract trace ID in a backwards-compatible way.
+    trace_id = await get_trace_id_from_request(request)
+
+    # Store on request.state using the canonical correlation_id key for downstream consumers.
+    request.state.correlation_id = trace_id
+
+    # Bind into structlog context (best-effort).
+    set_trace_context(trace_id)
+
+    try:
+        response = await call_next(request)
+    finally:
+        # Ensure context is cleared regardless of handler outcome.
+        clear_trace_context()
+
+    # Always echo trace ID back to the client.
+    response.headers[TRACE_HEADER_NAME] = trace_id
+    return response
+
 # --- Global State ---
 updated_files = {}
 approval_events = {}
@@ -56,8 +138,11 @@ is_paused = False
 pause_event = asyncio.Event()
 pause_event.set()  # Start in un-paused state
 
-global_terminal_socket = None
+# Terminal WebSocket Management - Support multiple connections
+active_terminal_sockets = set()  # Set of active WebSocket connections
 global_terminal_container = None  # Shared container for agent and user
+terminal_health_monitor_task = None
+terminal_socket_lock = asyncio.Lock()
 
 
 def _run_command_in_container(container, command: str):
@@ -95,11 +180,75 @@ def _write_file_archive(container, full_path: str, content: str):
 # --- End Global State ---
 
 
+# --- Terminal Health Monitoring ---
+
+async def monitor_terminal_health():
+    """Background task to monitor terminal connections and clean up dead sockets."""
+    logger.info("🔍 Starting terminal health monitor...")
+    
+    while True:
+        try:
+            await asyncio.sleep(30)  # Check every 30 seconds
+            
+            # Remove dead WebSocket connections
+            dead_sockets = set()
+            for socket in active_terminal_sockets:
+                if socket.client_state.name in ['DISCONNECTED', 'CONNECTING']:
+                    dead_sockets.add(socket)
+            
+            if dead_sockets:
+                logger.info(f"🧹 Cleaning up {len(dead_sockets)} dead terminal sockets")
+                active_terminal_sockets.difference_update(dead_sockets)
+                
+                # If no more sockets, also clean up the container
+                if not active_terminal_sockets and global_terminal_container:
+                    logger.info("📦 No more active terminal sockets, cleaning up container")
+                    await cleanup_terminal_container()
+            
+        except Exception as e:
+            logger.error(f"❌ Error in terminal health monitor: {e}")
+            await asyncio.sleep(5)
+
+async def cleanup_terminal_container():
+    """Clean up the global terminal container."""
+    global global_terminal_container
+    
+    if global_terminal_container:
+        try:
+            logger.info(f"🧹 Stopping terminal container: {global_terminal_container.id}")
+            global_terminal_container.stop()
+            global_terminal_container.remove()
+        except Exception as e:
+            logger.warning(f"Error cleaning up terminal container: {e}")
+        finally:
+            global_terminal_container = None
+
+async def broadcast_to_terminal_sockets(message: str):
+    """Broadcast a message to all connected terminal WebSocket clients."""
+    if not active_terminal_sockets:
+        logger.debug("📡 No active terminal sockets to broadcast to")
+        return
+    
+    dead_sockets = set()
+    for socket in active_terminal_sockets:
+        try:
+            if socket.client_state.name == 'CONNECTED':
+                await socket.send_text(message)
+            else:
+                dead_sockets.add(socket)
+        except Exception as e:
+            logger.warning(f"❌ Failed to send to terminal socket: {e}")
+            dead_sockets.add(socket)
+    
+    # Clean up dead sockets
+    if dead_sockets:
+        active_terminal_sockets.difference_update(dead_sockets)
+
 # --- Terminal WebSocket Helpers ---
 
-async def pipe_docker_to_ws(docker_socket, websocket: WebSocket):
-    """Coroutine to read from Docker and send to WebSocket."""
-    logger.info("🔄 Starting Docker → WebSocket pipe...")
+async def pipe_docker_to_ws(docker_socket, socket_id: str):
+    """Coroutine to read from Docker and broadcast to all terminal WebSockets."""
+    logger.info(f"🔄 Starting Docker → Terminal broadcast for {socket_id}...")
     bytes_transferred = 0
     chunks_transferred = 0
     
@@ -112,19 +261,22 @@ async def pipe_docker_to_ws(docker_socket, websocket: WebSocket):
             
             bytes_transferred += len(data)
             chunks_transferred += 1
-            logger.debug(f"📦 Docker → WS: {len(data)} bytes (chunk #{chunks_transferred})")
-            await websocket.send_text(data.decode('utf-8', errors='replace'))
+            decoded_data = data.decode('utf-8', errors='replace')
+            logger.debug(f"📦 Docker → Broadcast: {len(data)} bytes (chunk #{chunks_transferred})")
+            
+            # Broadcast to all connected terminal sockets
+            await broadcast_to_terminal_sockets(decoded_data)
             
     except (WebSocketDisconnect, ConnectionResetError):
-        logger.info(f"🔌 Terminal WS client disconnected (read). Transferred {bytes_transferred} bytes in {chunks_transferred} chunks.")
+        logger.info(f"🔌 Terminal connection {socket_id} disconnected (read). Transferred {bytes_transferred} bytes in {chunks_transferred} chunks.")
     except asyncio.CancelledError:
-        logger.info(f"⏹️ Pipe cancelled. Transferred {bytes_transferred} bytes in {chunks_transferred} chunks.")
+        logger.info(f"⏹️ Pipe cancelled for {socket_id}. Transferred {bytes_transferred} bytes in {chunks_transferred} chunks.")
         raise
     except Exception as e:
-        logger.warning(f"❌ Error in docker→ws pipe: {e}")
+        logger.warning(f"❌ Error in docker→ws pipe for {socket_id}: {e}")
         logger.exception("Full traceback:")
     finally:
-        logger.info(f"🧹 Closing Docker socket. Total: {bytes_transferred} bytes, {chunks_transferred} chunks")
+        logger.info(f"🧹 Docker socket cleanup for {socket_id}. Total: {bytes_transferred} bytes, {chunks_transferred} chunks")
         try:
             docker_socket.close()
         except Exception:
@@ -134,23 +286,23 @@ async def pipe_docker_to_ws(docker_socket, websocket: WebSocket):
 async def run_in_shared_terminal(command: str):
     """
     Executes a command in the globally shared terminal container
-    and pipes its output to the global WebSocket.
+    and broadcasts its output to all connected WebSocket clients.
     """
-    global global_terminal_socket, global_terminal_container
+    global global_terminal_container
     
     logger.info(f"🔨 Agent running command: {command}")
     
-    if not global_terminal_socket or not global_terminal_container:
+    if not active_terminal_sockets or not global_terminal_container:
         logger.warning(f"⚠️ No active terminal session. Command would be: {command}")
-        logger.warning(f"   global_terminal_socket: {global_terminal_socket}")
+        logger.warning(f"   Active sockets: {len(active_terminal_sockets)}")
         logger.warning(f"   global_terminal_container: {global_terminal_container}")
         return
     
     try:
-        # 1. Send the command to the user's terminal so they see it
+        # 1. Broadcast the command to all terminal clients
         # The \r\n simulates pressing Enter
-        logger.debug(f"📤 Sending command to WebSocket: $ {command}")
-        await global_terminal_socket.send_text(f"$ {command}\r\n")
+        logger.debug(f"📤 Broadcasting command to {len(active_terminal_sockets)} sockets: $ {command}")
+        await broadcast_to_terminal_sockets(f"$ {command}\r\n")
 
         # 2. Execute the command in the same container
         logger.debug(f"⚙️ Executing command in container...")
@@ -161,19 +313,19 @@ async def run_in_shared_terminal(command: str):
         )
         logger.debug(f"✅ Command executed, got {len(output_chunks)} output chunks")
 
-        # 3. Stream the output to the WebSocket
+        # 3. Broadcast the output to all terminal clients
         for idx, chunk in enumerate(output_chunks):
-            logger.debug(f"📤 Sending chunk {idx+1}/{len(output_chunks)} to WebSocket")
-            await global_terminal_socket.send_text(chunk.decode('utf-8', errors='replace'))
+            logger.debug(f"📤 Broadcasting chunk {idx+1}/{len(output_chunks)} to sockets")
+            await broadcast_to_terminal_sockets(chunk.decode('utf-8', errors='replace'))
 
-        await global_terminal_socket.send_text("\r\n") # Add a newline for clarity
+        await broadcast_to_terminal_sockets("\r\n") # Add a newline for clarity
         logger.info(f"✅ Command completed: {command}")
 
     except Exception as e:
         logger.error(f"❌ Failed to run command in shared terminal: {e}")
         logger.exception("Full traceback:")
         try:
-            await global_terminal_socket.send_text(f"\r\nError executing command: {e}\r\n")
+            await broadcast_to_terminal_sockets(f"\r\nError executing command: {e}\r\n")
         except:
             pass # Socket might be dead
 
@@ -774,9 +926,194 @@ async def stream_agent_run(prompt: str):
     return EventSourceResponse(full_agent_stream(prompt))
 
 
-@app.get("/api/files")
-async def list_files():
-    return {"files": []}
+# === File System Endpoints ===
+
+@app.get("/api/files/tree")
+async def get_file_tree(path: str = "/workspace"):
+    """
+    Get recursive file tree for workspace.
+    Returns hierarchical structure for file explorer.
+    """
+    import os
+    from pathlib import Path
+    
+    def build_tree(directory: str, max_depth: int = 5, current_depth: int = 0):
+        """Recursively build file tree."""
+        if current_depth >= max_depth:
+            return None
+            
+        try:
+            items = []
+            dir_path = Path(directory)
+            
+            if not dir_path.exists():
+                return None
+            
+            for item in sorted(dir_path.iterdir()):
+                # Skip hidden files and special directories
+                if item.name.startswith('.'):
+                    continue
+                    
+                item_data = {
+                    "name": item.name,
+                    "path": str(item.relative_to("/workspace")),
+                    "type": "directory" if item.is_dir() else "file"
+                }
+                
+                if item.is_dir():
+                    children = build_tree(str(item), max_depth, current_depth + 1)
+                    if children is not None:
+                        item_data["children"] = children
+                else:
+                    item_data["size"] = item.stat().st_size
+                    
+                items.append(item_data)
+                
+            return items
+        except Exception as e:
+            logger.error(f"Error building tree for {directory}: {e}")
+            return []
+    
+    tree = build_tree(path)
+    return {"tree": tree, "root": path}
+
+
+@app.get("/api/files/list")
+async def list_files(path: str = "/workspace"):
+    """List files in a specific directory (non-recursive)."""
+    import os
+    from pathlib import Path
+    
+    try:
+        dir_path = Path(path)
+        if not dir_path.exists():
+            return {"files": [], "error": "Directory not found"}
+        
+        files = []
+        for item in sorted(dir_path.iterdir()):
+            if item.name.startswith('.'):
+                continue
+                
+            files.append({
+                "name": item.name,
+                "path": str(item),
+                "type": "directory" if item.is_dir() else "file",
+                "size": item.stat().st_size if item.is_file() else None
+            })
+        
+        return {"files": files, "path": path}
+    except Exception as e:
+        logger.error(f"Error listing files in {path}: {e}")
+        return {"files": [], "error": str(e)}
+
+
+@app.get("/api/files/read")
+async def read_file(path: str):
+    """Read file content from workspace."""
+    from pathlib import Path
+    
+    try:
+        file_path = Path(path)
+        if not file_path.exists():
+            raise HTTPException(status_code=404, detail="File not found")
+        
+        if not file_path.is_file():
+            raise HTTPException(status_code=400, detail="Path is not a file")
+        
+        content = file_path.read_text()
+        return {
+            "content": content,
+            "path": path,
+            "size": file_path.stat().st_size
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error reading file {path}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/files/write")
+async def write_file(request: Request):
+    """Write content to file in workspace."""
+    from pathlib import Path
+    
+    data = await request.json()
+    path = data.get("path")
+    content = data.get("content", "")
+    
+    if not path:
+        raise HTTPException(status_code=400, detail="Path required")
+    
+    try:
+        file_path = Path(path)
+        
+        # Create parent directories if needed
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        
+        # Write content
+        file_path.write_text(content)
+        
+        return {
+            "success": True,
+            "path": path,
+            "size": file_path.stat().st_size
+        }
+    except Exception as e:
+        logger.error(f"Error writing file {path}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/files/create")
+async def create_file(request: Request):
+    """Create a new file or directory."""
+    from pathlib import Path
+    
+    data = await request.json()
+    path = data.get("path")
+    file_type = data.get("type", "file")  # "file" or "directory"
+    
+    if not path:
+        raise HTTPException(status_code=400, detail="Path required")
+    
+    try:
+        target_path = Path(path)
+        
+        if file_type == "directory":
+            target_path.mkdir(parents=True, exist_ok=True)
+        else:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.touch()
+        
+        return {"success": True, "path": path, "type": file_type}
+    except Exception as e:
+        logger.error(f"Error creating {file_type} {path}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/files/delete")
+async def delete_file(path: str):
+    """Delete a file or directory."""
+    from pathlib import Path
+    import shutil
+    
+    try:
+        target_path = Path(path)
+        
+        if not target_path.exists():
+            raise HTTPException(status_code=404, detail="Path not found")
+        
+        if target_path.is_dir():
+            shutil.rmtree(target_path)
+        else:
+            target_path.unlink()
+        
+        return {"success": True, "path": path}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error deleting {path}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/health")
@@ -790,10 +1127,204 @@ async def health_check():
 async def get_browser_vnc_url():
     """Get VNC WebSocket URL for frontend browser display."""
     return {
-        "vnc_url": "ws://localhost:6080",
+        "vnc_url": "ws://localhost:8002/api/browser/vnc-ws",
         "devtools_url": "http://localhost:9222",
         "status": "ready"
     }
+
+
+@app.websocket("/api/browser/vnc-ws")
+async def vnc_websocket_proxy(websocket: WebSocket):
+    """
+    High-performance VNC-to-WebSocket bridge built into FastAPI.
+    Eliminates the need for separate websockify process.
+    Connects to x11vnc on localhost:5900 inside Docker container.
+    """
+    import time
+    import traceback
+    
+    # Configuration
+    vnc_host = "localhost"
+    vnc_port = 5900
+    buffer_size = 65536  # 64KB
+    
+    # Metrics
+    bytes_sent_to_vnc = 0
+    bytes_sent_to_client = 0
+    messages_to_vnc = 0
+    messages_to_client = 0
+    start_time = time.time()
+    
+    logger.info("=" * 60)
+    logger.info("🖥️ VNC WebSocket Bridge: NEW CONNECTION")
+    logger.info("=" * 60)
+    logger.info(f"📍 Client: {websocket.client.host}:{websocket.client.port}")
+    logger.info(f"🎯 VNC Target: {vnc_host}:{vnc_port}")
+    logger.info(f"📦 Buffer Size: {buffer_size} bytes")
+    
+    await websocket.accept()
+    logger.info("✅ WebSocket connection accepted")
+    
+    vnc_reader = None
+    vnc_writer = None
+    client_to_vnc_task = None
+    vnc_to_client_task = None
+    
+    try:
+        # Connect to x11vnc server
+        logger.info(f"🔌 Connecting to VNC server at {vnc_host}:{vnc_port}...")
+        try:
+            vnc_reader, vnc_writer = await asyncio.wait_for(
+                asyncio.open_connection(vnc_host, vnc_port),
+                timeout=5.0
+            )
+            logger.info(f"✅ TCP connection to VNC server established")
+            logger.info(f"   Local: {vnc_writer.get_extra_info('sockname')}")
+            logger.info(f"   Remote: {vnc_writer.get_extra_info('peername')}")
+        except asyncio.TimeoutError:
+            logger.error(f"❌ Connection to VNC server timed out after 5s")
+            raise
+        except Exception as e:
+            logger.error(f"❌ Failed to connect to VNC server: {e}")
+            logger.error(f"   Traceback: {traceback.format_exc()}")
+            raise
+        
+        # Forward data from WebSocket client to VNC server
+        async def forward_to_vnc():
+            nonlocal bytes_sent_to_vnc, messages_to_vnc
+            try:
+                logger.info("📤 Client→VNC forwarding task started")
+                while True:
+                    data = await websocket.receive_bytes()
+                    data_len = len(data)
+                    bytes_sent_to_vnc += data_len
+                    messages_to_vnc += 1
+                    
+                    if messages_to_vnc % 100 == 0:  # Log every 100 messages
+                        logger.debug(f"📤 Sent {messages_to_vnc} messages, {bytes_sent_to_vnc} bytes to VNC")
+                    
+                    vnc_writer.write(data)
+                    await vnc_writer.drain()
+                    
+            except WebSocketDisconnect as e:
+                logger.info(f"📤 Client disconnected from VNC WebSocket: {e}")
+            except asyncio.CancelledError:
+                logger.info("📤 Client→VNC forwarding cancelled")
+                raise
+            except Exception as e:
+                logger.error(f"❌ Error in Client→VNC forwarding: {type(e).__name__}: {e}")
+                logger.error(f"   Traceback: {traceback.format_exc()}")
+                raise
+        
+        # Forward data from VNC server to WebSocket client
+        async def forward_to_client():
+            nonlocal bytes_sent_to_client, messages_to_client
+            try:
+                logger.info("📥 VNC→Client forwarding task started")
+                while True:
+                    data = await vnc_reader.read(buffer_size)
+                    if not data:
+                        logger.info("📭 VNC server closed connection (EOF)")
+                        break
+                    
+                    data_len = len(data)
+                    bytes_sent_to_client += data_len
+                    messages_to_client += 1
+                    
+                    if messages_to_client % 100 == 0:  # Log every 100 messages
+                        logger.debug(f"📥 Sent {messages_to_client} messages, {bytes_sent_to_client} bytes to client")
+                    
+                    await websocket.send_bytes(data)
+                    
+            except asyncio.CancelledError:
+                logger.info("📥 VNC→Client forwarding cancelled")
+                raise
+            except Exception as e:
+                logger.error(f"❌ Error in VNC→Client forwarding: {type(e).__name__}: {e}")
+                logger.error(f"   Traceback: {traceback.format_exc()}")
+                raise
+        
+        # Run both forwarding tasks concurrently
+        logger.info("🚀 Starting bidirectional forwarding...")
+        client_to_vnc_task = asyncio.create_task(forward_to_vnc())
+        vnc_to_client_task = asyncio.create_task(forward_to_client())
+        
+        # Wait for either task to complete (connection closed)
+        done, pending = await asyncio.wait(
+            [client_to_vnc_task, vnc_to_client_task],
+            return_when=asyncio.FIRST_COMPLETED
+        )
+        
+        logger.info(f"🏁 One forwarding task completed. Done: {len(done)}, Pending: {len(pending)}")
+        for task in done:
+            if task.exception():
+                logger.error(f"❌ Task failed with exception: {task.exception()}")
+        
+    except Exception as e:
+        logger.error(f"❌ VNC WebSocket proxy error: {type(e).__name__}: {e}")
+        logger.error(f"   Traceback: {traceback.format_exc()}")
+        try:
+            await websocket.close(code=1011)
+        except:
+            pass
+    
+    finally:
+        # Calculate session metrics
+        duration = time.time() - start_time
+        
+        # Cleanup
+        logger.info("=" * 60)
+        logger.info("🧹 VNC WebSocket Bridge: CLEANUP")
+        logger.info("=" * 60)
+        logger.info(f"⏱️  Session Duration: {duration:.2f}s")
+        logger.info(f"📤 Client→VNC: {messages_to_vnc} messages, {bytes_sent_to_vnc:,} bytes")
+        logger.info(f"📥 VNC→Client: {messages_to_client} messages, {bytes_sent_to_client:,} bytes")
+        
+        if duration > 0:
+            logger.info(f"📊 Throughput: {(bytes_sent_to_client / duration / 1024):.2f} KB/s to client")
+        
+        if vnc_writer:
+            logger.info("🔌 Closing VNC TCP connection...")
+            try:
+                vnc_writer.close()
+                await vnc_writer.wait_closed()
+                logger.info("✅ VNC TCP connection closed")
+            except Exception as e:
+                logger.error(f"❌ Error closing VNC connection: {e}")
+        
+        if client_to_vnc_task and not client_to_vnc_task.done():
+            logger.info("🛑 Cancelling Client→VNC task...")
+            client_to_vnc_task.cancel()
+            try:
+                await client_to_vnc_task
+            except asyncio.CancelledError:
+                pass
+        
+        if vnc_to_client_task and not vnc_to_client_task.done():
+            logger.info("🛑 Cancelling VNC→Client task...")
+            vnc_to_client_task.cancel()
+            try:
+                await vnc_to_client_task
+            except asyncio.CancelledError:
+                pass
+        
+        try:
+            # Only close if not already closed
+            if websocket.client_state.name != 'DISCONNECTED':
+                await websocket.close()
+                logger.info("✅ WebSocket closed")
+            else:
+                logger.info("ℹ️ WebSocket already disconnected")
+        except Exception as e:
+            # Handle "already closed" errors gracefully
+            if "after sending 'websocket.close'" in str(e) or "response already completed" in str(e):
+                logger.info("ℹ️ WebSocket already closed (cleanup)")
+            else:
+                logger.error(f"❌ Error closing WebSocket: {e}")
+        
+        logger.info("=" * 60)
+        logger.info("✅ VNC WebSocket Bridge: SESSION ENDED")
+        logger.info("=" * 60)
 
 
 @app.post("/api/browser/initialize")
@@ -1061,86 +1592,133 @@ async def upload_image(file: UploadFile = File(...)):
 async def terminal_websocket_endpoint(websocket: WebSocket):
     """
     WebSocket endpoint for the SHARED interactive terminal.
-    Spawns a Docker container with /bin/bash for bidirectional shell access.
+    Supports multiple concurrent connections, all sharing the same Docker container.
     """
-    global global_terminal_socket, global_terminal_container
+    global global_terminal_container, terminal_health_monitor_task
     
-    logger.info("🔌 Terminal WebSocket connection attempt")
-    
-    if global_terminal_socket:
-        logger.warning("⚠️ Terminal session already active, rejecting connection")
-        await websocket.close(code=1008, reason="Terminal session already active")
-        return
-    
-    logger.info("✅ Accepting WebSocket connection...")
+    # Add client to active sockets
     await websocket.accept()
-    global_terminal_socket = websocket
-    logger.info("✅ Terminal WebSocket connected and stored in global_terminal_socket")
+    client_id = f"{websocket.client.host}:{websocket.client.port}"
+    active_terminal_sockets.add(websocket)
     
-    client = docker.from_env()
-    container = None
-    read_task = None
+    logger.info(f"🔌 Terminal WebSocket connected: {client_id} (Total: {len(active_terminal_sockets)})")
     
+    # Start health monitor if not running
+    if not terminal_health_monitor_task or terminal_health_monitor_task.done():
+        terminal_health_monitor_task = asyncio.create_task(monitor_terminal_health())
+    
+    # Ensure terminal container is running
+    if not global_terminal_container:
+        async with terminal_socket_lock:
+            # Double-check after acquiring lock
+            if not global_terminal_container:
+                logger.info("🐳 Spawning Docker container (ubuntu:latest)...")
+                try:
+                    client = docker.from_env()
+                    container = client.containers.run(
+                        "ubuntu:latest",
+                        command=["/bin/bash", "-i"],  # Interactive mode
+                        stdin_open=True,
+                        tty=True,
+                        detach=True,
+                        working_dir="/app",  # Set working directory
+                        environment={
+                            "TERM": "xterm-256color",
+                            "PS1": "\\u@container:\\w$ ",  # Custom prompt
+                            "HOME": "/root"
+                        }
+                    )
+                    global_terminal_container = container
+                    logger.info(f"✅ Spawned SHARED terminal container: {container.id}")
+
+                    # Start the read pipe from container to broadcast
+                    logger.info("📡 Attaching to container socket for broadcasting...")
+                    s = container.attach_socket(params={'stdin': 1, 'stdout': 1, 'stderr': 1, 'stream': 1})
+                    logger.info("✅ Socket attached, starting broadcast pipe...")
+                    asyncio.create_task(pipe_docker_to_ws(s, container.id))
+                    
+                    # Give bash time to start and send initial commands
+                    await asyncio.sleep(0.5)
+                    logger.info("📤 Sending initial commands to trigger bash output...")
+                    s._sock.send(b'pwd\n')
+                    await asyncio.sleep(0.2)
+                    s._sock.send(b'clear\n')
+                    await asyncio.sleep(0.1)
+                    logger.info("✅ Terminal fully operational and broadcasting")
+                    
+                except Exception as e:
+                    logger.error(f"❌ Failed to spawn terminal container: {e}")
+                    await websocket.close(code=1011, reason="Failed to initialize terminal")
+                    active_terminal_sockets.discard(websocket)
+                    return
+    
+    # Welcome message for this specific client
     try:
-        logger.info("🐳 Spawning Docker container (ubuntu:latest)...")
-        container = client.containers.run(
-            "ubuntu:latest",
-            command=["/bin/bash", "-i"],  # Interactive mode
-            stdin_open=True,
-            tty=True,
-            detach=True,
-            working_dir="/app",  # Set working directory
-            environment={
-                "TERM": "xterm-256color",
-                "PS1": "\\u@container:\\w$ ",  # Custom prompt
-                "HOME": "/root"
-            }
-        )
-        global_terminal_container = container
-        logger.info(f"✅ Spawned SHARED terminal container: {container.id}")
-
-        logger.info("📡 Attaching to container socket...")
-        s = container.attach_socket(params={'stdin': 1, 'stdout': 1, 'stderr': 1, 'stream': 1})
-        logger.info("✅ Socket attached, starting read pipe...")
-        read_task = asyncio.create_task(pipe_docker_to_ws(s, websocket))
-        logger.info("✅ Read task created, terminal is fully operational")
-        
-        # Give bash time to start and send commands to trigger output
-        await asyncio.sleep(0.3)
-        logger.info("📤 Sending initial commands to trigger bash output...")
-        # Send pwd command to force output and show we're working
-        s._sock.send(b'pwd\n')
-        await asyncio.sleep(0.2)
-        # Send clear to clean up
-        s._sock.send(b'clear\n')
-        await asyncio.sleep(0.1)
-
-        logger.info("👂 Listening for WebSocket messages from client...")
-        while True:
-            data_from_client = await websocket.receive_text()
-            logger.debug(f"📨 Received from client: {data_from_client[:50]}...")
-            await asyncio.to_thread(
-                s._sock.send,
-                data_from_client.encode('utf-8')
-            )
-
-    except (WebSocketDisconnect, ConnectionResetError):
-        logger.info("Terminal WS client disconnected (main).")
+        welcome_msg = f"\r\n🚀 Connected to shared terminal (Client: {client_id})\r\n📡 Broadcasting terminal output to {len(active_terminal_sockets)} clients\r\n💡 Type commands and press Enter to execute\r\n🔄 All clients see the same terminal output\r\n\r\n"
+        await websocket.send_text(welcome_msg)
     except Exception as e:
-        logger.error(f"Terminal WS error: {e}")
-    finally:
-        if read_task: read_task.cancel()
-        if container:
-            logger.info(f"Stopping SHARED terminal container: {container.id}")
+        logger.warning(f"Failed to send welcome message: {e}")
+    
+    # Handle messages from this client
+    read_task = None
+    try:
+        # Create task to listen for this client's messages
+        async def handle_client_input():
+            nonlocal read_task
             try:
-                container.stop()
-                container.remove()
+                while True:
+                    data_from_client = await websocket.receive_text()
+                    if not global_terminal_container:
+                        break
+                        
+                    logger.debug(f"📨 Client {client_id} sent: {data_from_client[:50]}...")
+                    
+                    # Send command to the shared terminal
+                    docker_socket = global_terminal_container.attach_socket(
+                        params={'stdin': 1, 'stdout': 1, 'stderr': 1, 'stream': 1}
+                    )
+                    await asyncio.to_thread(
+                        docker_socket._sock.send,
+                        data_from_client.encode('utf-8')
+                    )
+                    docker_socket.close()
+                    
+            except WebSocketDisconnect:
+                logger.info(f"🔌 Client {client_id} disconnected")
             except Exception as e:
-                logger.warning(f"Error cleaning up container: {e}")
-        global_terminal_socket = None
-        global_terminal_container = None
+                logger.error(f"❌ Error handling client {client_id}: {e}")
+        
+        read_task = asyncio.create_task(handle_client_input())
+        
+        # Wait for the client handler to finish (disconnect or error)
+        await read_task
+        
+    except (WebSocketDisconnect, ConnectionResetError):
+        logger.info(f"🔌 Client {client_id} disconnected")
+    except Exception as e:
+        logger.error(f"❌ Terminal WS error for {client_id}: {e}")
+    finally:
+        # Clean up this client
+        active_terminal_sockets.discard(websocket)
+        if read_task and not read_task.done():
+            read_task.cancel()
+            
+        logger.info(f"🧹 Client {client_id} removed from active sockets (Remaining: {len(active_terminal_sockets)})")
+        
+        # If no more clients, schedule container cleanup
+        if not active_terminal_sockets and global_terminal_container:
+            logger.info("📦 No more active terminal clients, scheduling container cleanup...")
+            # Use a small delay to allow for quick reconnections
+            asyncio.create_task(cleanup_terminal_container_later(30))
+
+async def cleanup_terminal_container_later(delay_seconds: int = 30):
+    """Cleanup terminal container after a delay, only if still no clients."""
+    await asyncio.sleep(delay_seconds)
+    if not active_terminal_sockets and global_terminal_container:
+        logger.info("🧹 Cleaning up unused terminal container")
+        await cleanup_terminal_container()
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8002)
