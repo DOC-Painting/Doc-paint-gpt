@@ -26,7 +26,7 @@ class SERPParser:
         ]
         
     async def parse_google_results(self, page, session_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Extract top 5 organic results from Google SERP"""
+        """Extract top 10 organic results from Google SERP"""
         start_time = time.time()
         try:
             results = await page.evaluate("""
@@ -51,7 +51,7 @@ class SERPParser:
                                !result.closest('.ULSxyf'); // Remove featured snippets
                     });
                     
-                    for (let i = 0; i < Math.min(5, organicResults.length); i++) {
+                    for (let i = 0; i < Math.min(10, organicResults.length); i++) {
                         const result = organicResults[i];
                         const titleEl = result.querySelector('h3') ||
                                        result.querySelector('[role="heading"]') ||

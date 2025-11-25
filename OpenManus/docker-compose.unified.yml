@@ -1,4 +1,4 @@
-version: '3.8'
+
 
 services:
   manus-sandbox:
@@ -6,16 +6,20 @@ services:
     container_name: manus-sandbox
     restart: unless-stopped
     runtime: nvidia
+    shm_size: '8gb'  # Increase shared memory for Chrome (default 64MB is too small)
     
+    user: root
+
     ports:
       - "5900:5900"   # VNC (internal - FastAPI connects to this)
-      - "9222:19222"  # Chrome DevTools Protocol (host:9222 → container:19222 → Chrome:9222)
-      - "8000-8100:8000-8100"  # Dev servers
+      - "9222:9222"  # Chrome DevTools Protocol (host:9222 → container:19222 → Chrome:9222)
+      - "8080-8180:8000-8100"  # Dev servers (mapped to 8080+ to avoid conflict)
       # Note: WebSocket VNC bridge handled by FastAPI on port 8002
     
     volumes:
       # Persistent workspace
       - manus-workspace:/workspace
+      - /home/thedoc/metagpt:/metagpt:ro
     
     environment:
       - DISPLAY=:99
@@ -24,16 +28,18 @@ services:
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=all
       - PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+      - CDP_URL=http://localhost:9222
+      - ALLOW_ROOT=true 
     
     # Resource limits (optional)
     deploy:
       resources:
         limits:
-          cpus: '4'
-          memory: 4G
+          cpus: '8'
+          memory: 16G
         reservations:
-          cpus: '2'
-          memory: 2G
+          cpus: '4'
+          memory: 8G
 
   sequential-thinking:
     image: mcp/sequentialthinking:latest
@@ -44,6 +50,69 @@ services:
     networks:
       - manus-network
 
+  filesystem-mcp-server:
+    build:
+      context: ../mcp-servers
+      dockerfile: src/filesystem/Dockerfile
+    container_name: manus-filesystem-mcp
+    restart: unless-stopped
+    ports:
+      - "3003:8003"
+    volumes:
+      - manus-workspace:/workspace
+      - /home/thedoc/metagpt:/metagpt:ro
+    environment:
+      - PORT=8003
+      - ALLOWED_DIRECTORIES=/workspace,/metagpt
+    entrypoint: ["node", "/app/dist/sse.js", "/workspace", "/metagpt"]
+    networks:
+      - manus-network
+
+  memory-mcp-server:
+    build:
+      context: ../mcp-servers
+      dockerfile: src/memory/Dockerfile
+    container_name: manus-memory-mcp
+    restart: unless-stopped
+    ports:
+      - "3004:8004"
+    volumes:
+      - manus-memory-data:/app/data
+    environment:
+      - PORT=8004
+      - MEMORY_FILE_PATH=/app/data/memory.jsonl
+    entrypoint: ["node", "/app/dist/sse.js"]
+    networks:
+      - manus-network
+
+  fetch-mcp-server:
+    build:
+      context: ../mcp-servers/src/fetch
+      dockerfile: Dockerfile
+    container_name: manus-fetch-mcp
+    restart: unless-stopped
+    ports:
+      - "3005:3005"
+    environment:
+      - PORT=3005
+    networks:
+      - manus-network
+
+  # everything-mcp-server:
+  #   build:
+  #     context: ../mcp-servers
+  #     dockerfile: src/everything/Dockerfile
+  #   container_name: manus-everything-mcp
+  #   restart: unless-stopped
+  #   ports:
+  #     - "3001:3001"
+  #   environment:
+  #     - PORT=3001
+  #   entrypoint: ["node", "/app/dist/sse.js"]
+  #   networks:
+  #     - manus-network
+
+
 networks:
   manus-network:
     driver: bridge
@@ -51,3 +120,5 @@ networks:
 volumes:
   manus-workspace:
     name: manus-workspace
+  manus-memory-data:
+    name: manus-memory-data

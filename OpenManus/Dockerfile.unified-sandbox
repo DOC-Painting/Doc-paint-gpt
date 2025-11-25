@@ -51,6 +51,16 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/
 # Set up Python environment
 RUN python3 -m pip install --root-user-action=ignore --upgrade pip setuptools wheel
 
+# Create isolated virtual environment for MetaGPT
+# Required because MetaGPT has conflicting dependencies with browser-use
+RUN python3 -m venv /opt/metagpt-venv && \
+    /opt/metagpt-venv/bin/pip install --upgrade pip && \
+    /opt/metagpt-venv/bin/pip install metagpt
+
+# Create wrapper script to run MetaGPT from venv
+RUN echo '#!/bin/bash\n/opt/metagpt-venv/bin/python -m metagpt.startup "$@"' > /usr/local/bin/metagpt && \
+    chmod +x /usr/local/bin/metagpt
+
 # Install browser-use (includes playwright as dependency!)
 RUN pip install --root-user-action=ignore --no-cache-dir browser-use~=0.1.40
 

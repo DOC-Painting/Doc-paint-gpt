@@ -1,6 +1,43 @@
 # Comprehensive OpenManus + MetaGPT System Architecture - Final Corrected Implementation
 
-## Holistic Workstreams Overview (verified Nov 2025)
+## High-Level Architecture Overview
+
+![Three-Loop System Architecture](/home/thedoc/Pictures/programimage.png)
+
+### The Complete System: Three Interconnected Loops
+
+🟢 **Research Loop (Left - GREEN)**
+
+- OpenManus performs web research, SERP parsing, DOM extraction
+- Browser automation with Rango hints overlay
+- Vision analysis (qwen3-vl) for screenshot understanding
+- **Feeds into →** Data Analyst & Insights Engine
+
+🟣 **Data Analyst & Insights Engine (CENTER - PURPLE)**
+
+- Synthesizes research data into structured specifications
+- Generates 5 spec files (constitution.md, spec.md, plan.md, tasks.md, research.md)
+- **Human-in-the-Loop approval gate** (HITL)
+- Strategy evolution and lesson learning
+- **Feeds into →** Terminal/Coder Loop
+
+🟠 **Terminal/Coder Loop (Right - ORANGE)**
+
+- MetaGPT reads approved specs
+- Executes terminal commands in Docker sandbox
+- Writes code files visible in VNC editor
+- Outputs to `/workspace` directory
+
+⭐ **Safe Improvement Loop (Top - BLUE)**
+
+- Monitors execution results across all loops
+- Learns from successes and failures
+- Informs both Research and Coder strategies
+- Stores lessons in Neo4j knowledge graph
+
+---
+
+## Holistic Workstreams Overview (verified Nov 2025)
 
 I have re-reviewed the codebase (graph integrations, strategy loop, executor hooks, curiosity services, UI/browser overlays, telemetry, and documentation) and confirmed the statements below accurately reflect the current implementation status. The backlog is organized into five coordinated workstreams that map detailed tasks to the remaining architectural gaps.
 
@@ -48,6 +85,21 @@ Focus: reliability, guardrails, and authoritative references.
 - **Guardrails & Evaluation (⏳ planned)**: create automated assessments for strategy upgrades/regressions, including offline replay tests.
 - **Documentation & Guides (🟢 ongoing)**: this architecture doc, overlay usage guides, and workflow PRDs updated; continue producing executable examples and API references for new components.
 
+## Reality vs Implementation (Research & Learning, Nov 2025)
+
+- **Research endpoints (actual wiring)**
+  - `/api/chat/research` (SSE) in `app/api/research_chat.py` now routes through `ManusEnhancedResearchAgent` plus MCP-based sequential thinking and stores research evidence in Graphiti via `get_graphiti().add_episode(...)`.
+  - `/api/simple-research-chat` (POST) in `app/api/simple_research_chat.py` uses the enhanced `ResearchAgent` via `execute_research_query` for one-shot, non-streaming research reports.
+- **Tool stack used during research**
+  - Core tools: `BrowserUseTool`, `WebSearch`, `PythonExecute`, `StrReplaceEditor`, `AskHuman`, `Terminate`, `PlanningTool`.
+  - These operate against a live, non-headless Chrome instance managed by `browser_service` (with Rango-style hints overlay), a shared Docker-backed terminal (xterm.js), and file editing via the editor tools.
+- **Sequential thinking and research quotas**
+  - Sequential thinking is fully wired via `SequentialThinkingIntegration` and the `sequential_thinking` MCP server; it is used by `ResearchAgent`, `ManusEnhancedResearchAgent`, `conversational_chat`, and the research SSE endpoint.
+  - Research-oriented endpoints enforce structured exploration (SERP parsing, DOM capture, YouTube search, evidence quotas) before allowing final synthesis.
+- **Neo4j/Graphiti learning loop (what exists vs what is wired)**
+  - Graphiti integration is implemented and used: `app/api/graphiti_api.py` plus `app/memory/graphiti_integration.py` expose a shared Neo4j-backed knowledge graph, and research flows persist episodes directly into it.
+  - Learning components (`CuriosityController`, `StrategyResolver`, `CuriosityIntegration`, `ExecutorIntegration`) implement the Task/Plan/Step/Action/Failure/Lesson/Strategy/KnowledgeGap patterns from `cypher_training_examples.json`, but executor hooks are not yet consistently invoked from all agent/flow execution paths, so the full lifecycle graph is **foundational but not yet saturated by every run**.
+
 ## Operational Execution Loops (validated Nov 2025)
 
 Each interface surface runs as a closed-loop workflow with planning, execution, observation, and reflection stages. I rechecked the autonomous loop coordinator, `BrowserUseTool`, `ComputerUseTool`, sandbox adapters, and telemetry pipeline to ensure these descriptions align with the code.
@@ -72,9 +124,16 @@ The building agent capability emerges from the integration of the computer syste
 ### Computer System (Terminal + Filesystem + Code Editor) Loop
 
 1. **Plan** – PlanningTool surfaces command intents which flow into `agent/autonomous_loop.py` action queue.
-2. **Execute** – `tool/bash.py`, `tool/python_execute.py`, and `tool/computer_use_tool.py` proxy commands into the sandbox; stdout streams back to the UI terminal panel in real time.
+2. **Execute** – `tool/bash.py`, `tool/python_execute.py`, and `tool/computer_use_tool.py` proxy commands into the sandbox; stdout streams back to the UI terminal panel in real time via **shared bash session**.
 3. **Observe** – `research_metrics` telemetry logs command output, exit codes, and duration for later analysis.
 4. **Reflect** – Planner and curiosity modules tag failed commands; persistent gaps route into the learning loop for strategy updates.
+
+**Terminal System Implementation (Nov 2025 Update)**:
+- **Shared Interactive Bash**: User and agent commands execute in the SAME bash session via `global_terminal_socket`, ensuring shared state (environment variables, working directory, process state).
+- **Persistent Workspace**: All operations occur in `/workspace` (Docker volume `manus-workspace`), persisting across container restarts and accessible from host at `/var/lib/docker/volumes/manus-workspace/_data`.
+- **WebSocket Terminal**: `TerminalTab.jsx` connects to `/api/terminal-ws` endpoint, rendering a Kali Linux-style prompt with automatic venv/conda detection.
+- **Race Condition Prevention**: `terminal_command_lock` mutex prevents concurrent writes when user types while agent executes.
+- **Export API**: `GET /api/export-workspace` generates .zip of workspace, excluding sensitive files (constitution.md, .env, .git, node_modules).
 
 ### Code Editor Loop (Building Agent Component)
 
@@ -100,6 +159,113 @@ The building agent capability emerges from the integration of the computer syste
 4. **Reinforce** – Neo4j Aura stores updated graph state while vector embeddings (Qdrant) aid retrieval; roadmap notes anticipate distilling long-term knowledge back into model fine-tuning.
 
 ## Persistent Knowledge Graph Blueprint (verified Nov 2025)
+## The Relay Race Architecture: Human-Approved Handoff Pattern (verified Nov 2025)
+
+The complete system implements a **Relay Race** pattern where autonomous agents pass a "baton" through a human approval gate before execution. This architecture eliminates hallucination risk through file-based truth grounding and explicit human-in-the-loop (HITL) validation.
+
+### The Three Runners
+
+**Runner 1: Research Loop (Data Gathering)**
+- **Agent**: `ManusEnhancedResearchAgent` + `DataAnalystAgent`
+- **Endpoint**: `/api/research/with_analysis` (SSE streaming)
+- **File**: `app/api/research_with_analyst.py`
+- **Output**: 5 markdown specification files (the "baton")
+- **Storage**: Docker volume at `/workspace/session_{session_id}/`
+
+**The Handoff Zone: Human-in-the-Loop Approval**
+- **UI Component**: `ApprovalModal.jsx` (5 individual file buttons)
+- **File**: `manus_ui_frontend/src/components/ApprovalModal.jsx`
+- **User Actions**: View, edit, approve, or reject specs
+- **Critical Feature**: Constitution.md contains secrets (WiFi credentials, API keys) - user must validate
+
+**Runner 2: Implementation Loop (Code Building)**
+- **Agent**: MetaGPT `Engineer2` with constitution injection
+- **Endpoint**: `/api/execute-specs` (SSE streaming)
+- **File**: `app/api/spec_execution_api.py`
+- **Wrapper**: `metagpt_openmanus_wrapper.py`
+- **Execution**: Reads specs from disk, injects constitution into system prompt, builds code
+
+### The Baton: Five Specification Files
+
+Written to: `/workspace/session_{session_id}/`
+- `constitution.md` - Project principles, secrets, guardrails
+- `spec.md` - Feature specifications and user stories
+- `plan.md` - Technical implementation plan
+- `tasks.md` - Actionable task breakdown
+- `research.md` - Research findings and evidence
+
+### Exact Implementation: The Handoff Code
+
+**Step 1: Research Agent Writes Specs to Disk**
+```python
+# File: app/api/research_with_analyst.py:355-370
+workspace_dir = Path("/workspace")
+session_dir = workspace_dir / f"session_{session_id}"
+session_dir.mkdir(parents=True, exist_ok=True)
+
+for file_name, content in spec_files.items():
+    file_path = session_dir / f"{file_name}.md"
+    with open(file_path, 'w', encoding='utf-8') as f:
+        f.write(content)  # WRITES TO DISK (Source of Truth)
+```
+
+**Step 2: User Clicks Build - Handoff Triggered**
+```typescript
+// File: useOpenManus.ts:427-437
+const response = await fetch('/api/execute-specs', {
+  method: 'POST',
+  body: JSON.stringify({
+    session_id: state.sessionId,  // Links Loop1 to Loop2
+    constitution_md: state.editedSpec.constitution_md,
+    spec_md: state.editedSpec.spec_md,
+    plan_md: state.editedSpec.plan_md,
+    tasks_md: state.editedSpec.tasks_md
+  })
+});
+```
+
+**Step 3: MetaGPT Wrapper Injects Constitution**
+```python
+# File: metagpt_openmanus_wrapper.py:561-592
+engineer_system_prompt = f"""You are an expert software engineer.
+
+# PROJECT CONSTITUTION (MUST FOLLOW)
+{constitution}
+
+# APPROVED SPECIFICATIONS
+{spec}
+"""
+ctx.system_prompt = engineer_system_prompt
+engineer = Engineer2(context=ctx)
+```
+
+### Critical Architecture Principles
+
+**1. Controller-Renderer Decoupling (Anti-Hallucination)**
+- **LLM Role**: Decide WHAT to do (logic, planning)
+- **Backend Role**: Execute actions on disk (source of truth)
+- **Frontend Role**: Read and display reality (from disk)
+- **Result**: UI can never show hallucinated code because it only reads from filesystem
+
+**2. File-Based Truth Grounding**
+```
+User asks: "Show me server.py"
+UI fetches: GET /api/fs/read?path=/workspace/session_123/server.py
+Backend reads: Actual bytes from Docker volume
+Monaco displays: REAL file content (not LLM memory)
+```
+
+**3. Router Registration (Critical for Handoff)**
+```python
+# File: app/api_server.py:71-73
+from app.api.research_with_analyst import router as research_analyst_router
+app.include_router(research_analyst_router, tags=["research-analyst"])
+
+# File: app/api_server.py:110-112
+from app.api.spec_execution_api import router as spec_execution_router
+app.include_router(spec_execution_router, tags=["spec-execution"])
+```
+
 
 I cross-checked this schema against the current StrategyResolver, Graphiti integration, curiosity services, and CypherValidator to ensure the tables below match the implemented and planned graph model.
 
@@ -605,6 +771,215 @@ The implementation status is now clearly marked and aligned with the actual code
 | Data extraction | 🔄 In progress | `Crawl4AI` adapter (planned Chrome DevTools integration) |
 
 > Verification notes: Directories under `app/tool/` were inspected to confirm each tool’s availability and purpose. Planned items (e.g., Memory MCP, Chrome DevTools, Crawl4AI enhancements) remain on the roadmap within Workstream 4.
+
+## Terminal & Workspace System (Nov 17 2025 Implementation)
+
+The terminal system provides a shared, persistent execution environment where both user and AI agent interact with the same bash session, ensuring true state sharing and file persistence.
+
+### Architecture
+
+**WebSocket Terminal (`/api/terminal-ws`)**:
+- Frontend: `TerminalTab.jsx` renders xterm.js terminal with full ANSI color support
+- Backend: `terminal_websocket_endpoint()` in `api_server.py` manages WebSocket connections
+- Container: Executes interactive bash in `manus-sandbox` Docker container
+
+**Shared Bash Session**:
+- Single `global_terminal_socket` shared between all clients and the agent
+- User keystrokes and agent commands go to the SAME bash process
+- Environment variables, working directory, and process state fully shared
+- `terminal_command_lock` mutex prevents race conditions during concurrent writes
+
+**Persistent Workspace**:
+- Docker volume: `manus-workspace` mounted at `/workspace` in container
+- Host path: `/var/lib/docker/volumes/manus-workspace/_data`
+- All agent-created files persist across container restarts
+- Accessible for direct host inspection and backup
+
+### Terminal Prompt
+
+**Kali Linux-Style Multi-line Prompt**:
+```bash
+┌──(manus㉿terminal)-[/workspace]
+└─$ 
+```
+
+**Auto-detection**:
+- Python venv: `(myenv) ┌──(manus㉿terminal)-[/workspace/project]`
+- Conda: `(base) ┌──(manus㉿terminal)-[/workspace]`
+- Detects `$VIRTUAL_ENV` and `$CONDA_DEFAULT_ENV` environment variables
+
+**Implementation** (Lines 1656-1661 in `api_server.py`):
+- Startup script `/tmp/terminal_start.sh` created dynamically
+- Sets `TERM=xterm-256color` for full color support
+- Custom PS1 with ANSI escape codes for green/blue colors
+
+### Agent Terminal Integration
+
+**Function**: `run_in_shared_terminal(command: str)` (Lines 313-348)
+
+**How It Works**:
+1. Acquires `terminal_command_lock` mutex
+2. Sends `command + "\n"` to `global_terminal_socket`
+3. Output automatically broadcasts via `pipe_docker_to_ws()`
+4. No separate exec_run—uses the same interactive bash as user
+
+**Benefits**:
+- Agent `cd /workspace/project` → User sees changed directory
+- User `export VAR=value` → Agent can use the variable
+- Shared command history and shell state
+
+### Workspace Export API
+
+**Endpoint**: `GET /api/export-workspace` (Lines 1747-1806)
+
+**Functionality**:
+- Zips `/var/lib/docker/volumes/manus-workspace/_data` from host
+- Returns `workspace.zip` as downloadable file
+- Automatically excludes sensitive files:
+  - `constitution.md` (contains sensitive data)
+  - `.env`, `.env.local`, `.env.production`
+  - `.git`, `__pycache__`, `node_modules`
+  - `.DS_Store`, `Thumbs.db`
+
+**Usage**:
+```bash
+curl http://localhost:8002/api/export-workspace -o workspace.zip
+```
+
+### File Persistence
+
+**Write Function**: `write_file_to_container(file_path, content)` (Lines 351-367)
+- Changed from `/app/` to `/workspace/` for persistence
+- Uses Docker's `put_archive` API for atomic file writes
+- All agent-created files survive container restarts
+
+**Tool Integration**:
+- `BashTool` executes commands in shared bash (`/workspace` as cwd)
+- `StrReplaceEditor` and `FileOperators` write to `/workspace`
+- `PythonExecute` runs scripts with access to persistent files
+
+### Container Tools
+
+**Pre-installed in `manus-sandbox`**:
+- Python 3.12.12 + pip
+- Node.js v20.19.2 + npm 9.2.0
+- git 2.47.3
+- gcc/g++/make
+- vim, nano, htop, tree
+- curl, wget, unzip
+
+**Python Packages**:
+- Web: Flask, FastAPI, uvicorn, requests
+- Data: pandas, numpy, beautifulsoup4
+- AI: langchain, openai, anthropic, browser-use, playwright
+- DB: SQLAlchemy, psycopg2-binary
+
+### Technical Details
+
+**WebSocket Flow**:
+1. Client connects → `active_terminal_sockets.add(websocket)`
+2. First connection spawns bash in container
+3. `pipe_docker_to_ws()` reads stdout/stderr, broadcasts to all sockets
+4. User input → `global_terminal_socket._sock.send()`
+5. Agent commands → same socket via `run_in_shared_terminal()`
+
+**State Management**:
+- `global_terminal_container`: Docker container reference
+- `global_terminal_socket`: Socket to bash stdin/stdout
+- `active_terminal_sockets`: Set of connected WebSocket clients
+- `terminal_command_lock`: Async mutex for write serialization
+
+**Health Monitoring**:
+- `monitor_terminal_health()` checks every 30 seconds
+- Removes dead WebSocket connections
+- Cleans up container after 30-second idle period (with no active clients)
+
+### Migration from Old System
+
+**Before (Isolated Sessions)**:
+- Agent used `exec_run()` in `/app` directory (ephemeral)
+- User had interactive bash in `/workspace` (persistent)
+- No shared state—separate bash instances
+
+**After (Shared Session)**:
+- Both use `global_terminal_socket` to single bash
+- Both work in `/workspace` (persistent)
+- Full state sharing (cd, export, process tree)
+
+**Changed Working Directory**:
+- All references to `/app` replaced with `/workspace`
+- `write_file_to_container()`: `/workspace/{file_path}`
+- `_run_command_in_container()`: `workdir="/workspace"`
+
+## Analyst Core & Internal Review (INSIGHTS Loop)
+
+The **Analyst Core** provides an internal-first "reflection" path over Graphiti + EvidenceStore, separate from tool-heavy TASK execution. It is implemented in `app/agent/analyst_core.py` and exposed via:
+
+- **`run_analyst_query(message: str, session_id: Optional[str]) -> AnalystCoreResult`**  
+  Parses a natural-language INSIGHTS request, fetches internal evidence (EvidenceStore, wired for future Graphiti/Qdrant expansion), and synthesizes a markdown answer using dedicated prompts.
+- **`run_analyst_query_stream(message: str, history: List[Dict[str, Any]], session_id: Optional[str])`**  
+  Streaming version used by the conversational SSE path when `MessageIntent` is `INSIGHTS`, emitting `research_progress` and `evidence_collected` events before the final answer.
+- **`run_internal_review(goal: str, session_id: Optional[str]) -> AnalystCoreResult`**  
+  Goal-shaped wrapper that asks the Analyst Core to summarize existing internal **evidence, failures, lessons, and strategies** relevant to a given TASK goal.
+
+### How internal review is wired into the Research Agent
+
+- **Entry point:** `ManusEnhancedResearchAgent` in `app/agent/manus_enhanced_research_agent.py`.
+- **Phase:** During **PHASE 1: ANALYZE**, `_analyze_goal(goal)` now calls `run_internal_review(goal, session_id)` **before** constructing the goal-analysis prompt.
+- The result is stored in `self.agent_context.context_data["internal_review"]` as:
+  - `summary`: Analyst Core’s final answer (markdown recap of existing knowledge).
+  - `evidence_count`: number of `AnalystEvidenceItem` used.
+  - `stats`: parsing/synthesis fallback flags and evidence stats from the Analyst Core.
+- The goal-analysis prompt is then grounded with a truncated **“INTERNAL REVIEW SUMMARY”** block so Manus’ reasoning about complexity, tools, and approach is informed by what it already knows.
+
+Net effect: every Manus autonomous research workflow now runs an **internal-first reflection step** over existing memory before planning external web/tool actions.
+
+### How to exercise the Analyst Core and internal review
+
+**From the conversational INSIGHTS path**
+
+1. Send an INSIGHTS-style message through the unified conversational endpoint, e.g.:  
+   - "what did you learn about graphiti agent memory?"  
+   - "show me the failures from the last coding task"  
+   - "just give me a quick recap"
+2. The `MessageIntent` classifier routes `INSIGHTS` messages to `run_analyst_query_stream`.
+3. You should see SSE events:
+   - `research_progress` with phases: `analyst_parse`, `analyst_fetch`, `analyst_synthesis`.
+   - `evidence_collected` for each internal evidence item.
+   - Final `message_chunk` / `message_complete` containing the Analyst Core answer.
+
+**From code (direct internal review for a goal)**
+
+```python
+from app.agent.analyst_core import run_internal_review
+
+result = await run_internal_review(
+    goal="Research the latest developments in AI agent frameworks",
+    session_id="<optional-session-id>",
+)
+
+print(result.final_answer)          # Internal summary (markdown)
+print(len(result.evidence_used))    # Number of evidence items consulted
+print(result.stats)                 # Fallback flags, evidence_count, etc.
+```
+
+**From the Manus autonomous research workflow**
+
+```python
+from app.agent.manus_enhanced_research_agent import run_manus_autonomous_task
+
+result = await run_manus_autonomous_task(
+    "Research the latest developments in AI agent frameworks",
+    require_approval=False,
+)
+
+analyze_phase = result["phases"]["analyze"]
+```
+
+- Logs will show:  
+  - `🧠 Internal review completed for goal analysis (evidence_count=...)`  
+  - Followed by `✅ Goal analysis completed - Complexity: ...`.
+- `self.agent_context.context_data["internal_review"]` (visible from within the agent) contains the stored internal review summary and stats used to ground subsequent planning and tool selection.
 
 ## System Flow Summary
 

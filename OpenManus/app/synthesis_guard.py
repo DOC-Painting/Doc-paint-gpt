@@ -31,13 +31,17 @@ class SynthesisStatus(Enum):
 @dataclass
 class SynthesisRequirements:
     """Configuration for synthesis requirements"""
-    min_domains: int = 2                    # Minimum distinct domains required
+    min_domains: int = 1                    # Minimum distinct domains required (relaxed from 2 to prevent Google loop)
     min_evidence_items: int = 3             # Minimum total evidence items
     min_quality_score: float = 0.4          # Minimum content quality score
     min_good_quality_items: int = 1         # Minimum items with GOOD or EXCELLENT quality
+    require_performance_evidence: bool = False  # Require recent performance audit before synthesis
+    performance_freshness_minutes: int = 10     # How recent (in minutes) performance evidence must be
     require_citations: bool = True          # Whether citations are required
     max_quota_override: bool = False        # Allow quota override
     domain_blacklist: List[str] = None      # Domains to exclude from count
+    allow_single_domain: bool = False       # Allow synthesis with single domain
+    single_domain_evidence_threshold: int = 5  # Additional evidence required for single domain
     
     def __post_init__(self):
         if self.domain_blacklist is None:
@@ -90,15 +94,34 @@ class SynthesisGuard:
         Returns detailed result with recommendations.
         """
         try:
-            # Get current evidence state
+            # Get current evidence state - use evidence store for normalized evidence with quality scores
             evidence_summary = self.evidence_collector.get_evidence_summary(session_id)
-            session_evidence = self.evidence_collector.get_session_evidence(session_id)
+            session_evidence = await self.evidence_store.query_evidence(EvidenceQuery(session_id=session_id))
+            
+            # DIAGNOSTIC: Log detailed evidence state
+            logger.info(f"🔍 DIAGNOSTIC - Synthesis check for {session_id}:")
+            logger.info(f"   - Total evidence: {evidence_summary['total_evidence']}")
+            logger.info(f"   - Distinct domains: {evidence_summary['distinct_domains']}")
+            logger.info(f"   - Domain list: {evidence_summary['domain_list']}")
+            logger.info(f"   - Evidence types: {evidence_summary['evidence_by_type']}")
+            logger.info(f"   - Required domains: {self.requirements.min_domains}")
+            logger.info(f"   - Required evidence items: {self.requirements.min_evidence_items}")
             
             # Check individual requirements
             checks = await self._run_synthesis_checks(session_id, evidence_summary, session_evidence, user_message)
             
+            # DIAGNOSTIC: Log individual check results
+            logger.info(f"🔍 DIAGNOSTIC - Individual checks for {session_id}:")
+            for check_name, (passed, message) in checks.items():
+                logger.info(f"   - {check_name}: {passed} - {message}")
+            
             # Determine overall status
             status, missing_reqs, recommendations = self._evaluate_checks(checks)
+            
+            # DIAGNOSTIC: Log final status determination
+            logger.info(f"🔍 DIAGNOSTIC - Final status for {session_id}: {status.value}")
+            logger.info(f"   - Missing requirements: {missing_reqs}")
+            logger.info(f"   - Recommendations: {recommendations}")
             
             # Build result
             result = SynthesisCheckResult(
@@ -145,12 +168,23 @@ class SynthesisGuard:
         """Run individual synthesis requirement checks"""
         checks = {}
         
-        # Check domain diversity
+        # Check domain diversity with flexible requirements
         valid_domains = self._get_valid_domains(evidence_summary["domain_list"])
-        checks["domain_diversity"] = (
-            len(valid_domains) >= self.requirements.min_domains,
-            f"Need at least {self.requirements.min_domains} distinct domains (have {len(valid_domains)})"
-        )
+        domain_count = len(valid_domains)
+        
+        # Check if single domain research is allowed and conditions are met
+        if (self.requirements.allow_single_domain and
+            domain_count == 1 and
+            evidence_summary["total_evidence"] >= self.requirements.single_domain_evidence_threshold):
+            checks["domain_diversity"] = (
+                True,
+                f"Single domain research allowed with {evidence_summary['total_evidence']} evidence items"
+            )
+        else:
+            checks["domain_diversity"] = (
+                domain_count >= self.requirements.min_domains,
+                f"Need at least {self.requirements.min_domains} distinct domains (have {domain_count})"
+            )
         
         # Check evidence quantity
         checks["evidence_quantity"] = (
@@ -177,10 +211,15 @@ class SynthesisGuard:
         if user_message and self.requirements.require_citations:
             citation_check = self._check_citation_format(user_message, session_evidence)
             checks["citation_format"] = citation_check
-        
+
+        # Check that performance evidence is present and fresh when required
+        if self.requirements.require_performance_evidence:
+            performance_check = self._check_performance_evidence(session_id, session_evidence)
+            checks["performance_evidence"] = performance_check
+
         # Check quota and overrides
         checks["quota_status"] = self._check_quota_status(session_id)
-        
+
         return checks
     
     def _evaluate_checks(self, checks: Dict[str, Tuple[bool, str]]) -> Tuple[SynthesisStatus, List[str], List[str]]:
@@ -208,6 +247,9 @@ class SynthesisGuard:
                 elif check_name == "citation_format":
                     recommendations.append("Format citations as [source: evidence_id]")
                     recommendations.append("Reference specific evidence items")
+                elif check_name == "performance_evidence":
+                    recommendations.append("Run Chrome DevTools performance audit before synthesizing")
+                    recommendations.append("Use get_performance_metrics to capture Core Web Vitals")
                 elif check_name == "quota_status":
                     if self.requirements.max_quota_override:
                         recommendations.append("Request quota override from administrator")
@@ -225,6 +267,8 @@ class SynthesisGuard:
             status = SynthesisStatus.LOW_QUALITY_EVIDENCE
         elif any("citation" in req.lower() for req in missing_requirements):
             status = SynthesisStatus.MISSING_CITATIONS
+        elif any("performance" in req.lower() for req in missing_requirements):
+            status = SynthesisStatus.INSUFFICIENT_EVIDENCE
         elif any("quota" in req.lower() for req in missing_requirements):
             status = SynthesisStatus.BLOCKED_BY_QUOTA
         else:
@@ -300,7 +344,45 @@ class SynthesisGuard:
             return False, f"Synthesis quota exceeded ({attempt_count}/5 attempts)"
         
         return True, "Within synthesis quota"
-    
+
+    def _check_performance_evidence(self, session_id: str, session_evidence: List[Any]) -> Tuple[bool, str]:
+        """Ensure performance report exists within freshness window"""
+        if not session_evidence:
+            return False, "No performance evidence collected yet"
+
+        performance_items = [
+            evidence for evidence in session_evidence
+            if getattr(evidence, "original_evidence_type", getattr(evidence, "evidence_type", "")) in ("performance_report", "performance_metrics")
+        ]
+
+        if not performance_items:
+            return False, "Missing Chrome DevTools performance report"
+
+        freshness_minutes = self.requirements.performance_freshness_minutes
+        if freshness_minutes is None or freshness_minutes <= 0:
+            return True, "Performance evidence present"
+
+        now = datetime.utcnow()
+        for item in performance_items:
+            captured_at = getattr(item, "normalized_at", None) or getattr(item, "captured_at", None)
+            if not captured_at:
+                continue
+            try:
+                if isinstance(captured_at, str):
+                    # Attempt common timestamp formats
+                    from dateutil import parser  # type: ignore
+                    captured_time = parser.isoparse(captured_at)
+                else:
+                    captured_time = captured_at
+
+                delta_minutes = (now - captured_time.replace(tzinfo=None)).total_seconds() / 60
+                if delta_minutes <= freshness_minutes:
+                    return True, "Recent performance report found"
+            except Exception as parse_error:
+                logger.warning(f"⚠️ Unable to parse performance evidence timestamp: {parse_error}")
+
+        return False, f"Performance report older than {freshness_minutes} minutes"
+
     def _estimate_completion_time(self, missing_requirements: List[str]) -> str:
         """Estimate time needed to meet missing requirements"""
         time_estimates = {
@@ -360,8 +442,8 @@ class SynthesisGuard:
         Generate synthesis prompt with evidence context and citation requirements.
         """
         try:
-            # Get session evidence
-            session_evidence = self.evidence_collector.get_session_evidence(session_id)
+            # Get session evidence from evidence store (normalized with quality scores)
+            session_evidence = await self.evidence_store.query_evidence(EvidenceQuery(session_id=session_id))
             evidence_summary = self.evidence_collector.get_evidence_summary(session_id)
             
             # Build evidence context
@@ -444,9 +526,9 @@ Begin your synthesis:
         }
         
         try:
-            # Extract evidence IDs from session
-            session_evidence = self.evidence_collector.get_session_evidence(session_id)
-            available_evidence_ids = {evidence.evidence_id for evidence in session_evidence 
+            # Extract evidence IDs from session (use evidence store for normalized evidence)
+            session_evidence = await self.evidence_store.query_evidence(EvidenceQuery(session_id=session_id))
+            available_evidence_ids = {evidence.evidence_id for evidence in session_evidence
                                     if hasattr(evidence, 'evidence_id')}
             
             # Check for citation patterns
@@ -517,6 +599,17 @@ def get_synthesis_guard() -> SynthesisGuard:
     if _synthesis_guard is None:
         _synthesis_guard = SynthesisGuard()
     return _synthesis_guard
+
+
+def get_synthesis_guard_with_flexible_domains() -> SynthesisGuard:
+    """Get synthesis guard instance with flexible domain requirements for single-domain research"""
+    # Create with flexible requirements - don't use singleton for flexible guard
+    requirements = SynthesisRequirements(
+        min_domains=1,  # Allow single domain
+        allow_single_domain=True,
+        single_domain_evidence_threshold=3  # Require 3 evidence items for single domain
+    )
+    return SynthesisGuard(requirements)
 
 
 async def initialize_synthesis_guard():

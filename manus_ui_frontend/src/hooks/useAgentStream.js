@@ -115,25 +115,42 @@ export function useAgentStream(prompt, setMessages) {
           ));
           break;
         
-        case 'file_update': // Handles full file content
+        case 'file_update': { // Handles full file content
           setCurrentFile({
             filename: data.filename,
             content: data.content
           });
           setCurrentView('editor'); // Auto-switch to editor
-          
+
+          const filePath = data.filename;
+          const segments = filePath.split('/');
+          const fileName = segments[segments.length - 1];
+          const extParts = fileName.split('.');
+          const extension = extParts.length > 1 ? extParts.pop().toLowerCase() : 'file';
+
           // Update file tree
           setFileTree(prev => {
-            const exists = prev.find(f => f.name === data.filename);
+            const exists = prev.find(f => f.path === filePath);
             if (!exists) {
-              return [...prev, { 
-                name: data.filename, 
-                type: 'file',
-                size: data.content?.length || 0
-              }];
+              return [
+                ...prev,
+                {
+                  path: filePath,
+                  name: fileName,
+                  type: extension,
+                  size: data.content?.length || 0
+                }
+              ];
             }
-            return prev;
+            // If it already exists, update size/content length to reflect latest
+            return prev.map(file =>
+              file.path === filePath
+                ? { ...file, size: data.content?.length || file.size }
+                : file
+            );
           });
+          break;
+        }
           break;
           
         case 'file_append': // Handles streaming chunks
@@ -143,6 +160,14 @@ export function useAgentStream(prompt, setMessages) {
             content: (prev?.filename === data.filename ? prev.content : "") + data.content_chunk
           }));
           setCurrentView('editor'); // Auto-switch to editor
+          setFileTree(prev => {
+            const filePath = data.filename;
+            return prev.map(file =>
+              file.path === filePath
+                ? { ...file, size: (file.size || 0) + (data.content_chunk?.length || 0) }
+                : file
+            );
+          });
           break;
           
         // 'terminal_write' is REMOVED. The WebSocket handles this.

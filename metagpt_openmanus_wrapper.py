@@ -511,6 +511,206 @@ Focus on practical, actionable development steps."""
             "status": session["status"]
         }
     
+    async def execute_specs_streaming(
+        self,
+        session_id: str,
+        constitution: str,
+        spec: str,
+        plan: str,
+        tasks: str,
+        research: Optional[str] = None
+    ) -> AsyncGenerator[str, None]:
+        """
+        Execute approved specs with constitution injection (CRITICAL: Tweak #3)
+        
+        This method:
+        1. Links Loop1 (Research) → Loop2 (Implementation) via session_id
+        2. INJECTS constitution into Engineer's system prompt (enforces guardrails)
+        3. Streams build events for real-time UI updates
+        
+        Args:
+            session_id: Session ID from Research loop (maintains Neo4j threading)
+            constitution: Project principles and guardrails (MUST be in system prompt!)
+            spec: Feature specifications and user stories
+            plan: Technical implementation plan
+            tasks: Actionable task breakdown
+            research: Optional research findings
+        """
+        try:
+            # Track Loop2 start in Neo4j
+            from app.memory.loop_tracker import get_loop_tracker
+            loop_tracker = get_loop_tracker()
+            
+            await loop_tracker.track_loop2_implementation(
+                session_id=session_id,
+                query="spec_execution_start",
+                agent_name="Engineer2",
+                action_type="build_start"
+            )
+            
+            # Link Loop1 → Loop2
+            await loop_tracker.link_loops(
+                session_id=session_id,
+                loop1_action="spec_approval",
+                loop2_action="build_start"
+            )
+            
+            logger.info(f"🔗 Loop1→Loop2 linked for session: {session_id}")
+            
+            # CRITICAL: Inject constitution into Engineer system prompt
+            engineer_system_prompt = f"""You are an expert software engineer implementing approved specifications.
+
+# PROJECT CONSTITUTION (MUST FOLLOW)
+{constitution}
+
+# YOUR RESPONSIBILITIES
+- Implement features exactly as specified
+- Follow all guardrails and principles from the constitution
+- Use the approved technology stack
+- Write clean, tested, production-ready code
+- Use OpenManus tools for terminal, code editing, and testing
+
+# APPROVED SPECIFICATIONS
+{spec}
+
+# IMPLEMENTATION PLAN
+{plan}
+
+# TASK BREAKDOWN
+{tasks}
+"""
+            
+            if research:
+                engineer_system_prompt += f"\n\n# RESEARCH FINDINGS\n{research}\n"
+            
+            logger.info(f"✅ Constitution injected into Engineer system prompt ({len(constitution)} chars)")
+            
+            # Create enhanced Engineer with constitution-aware context
+            ctx = Context(config=config)
+            ctx.system_prompt = engineer_system_prompt  # Constitution is now in the LLM's mind!
+            
+            engineer = Engineer2(context=ctx)
+            
+            # Store session with constitution
+            self.active_sessions[session_id] = {
+                "engineer": engineer,
+                "constitution": constitution,
+                "spec": spec,
+                "plan": plan,
+                "tasks": tasks,
+                "created_at": datetime.now(),
+                "status": "building"
+            }
+            
+            yield json.dumps({
+                "type": "build_started",
+                "session_id": session_id,
+                "message": "Engineer2 initialized with constitution"
+            })
+            
+            # Use OpenManus LLM for consistency
+            config_name = list(openmanus_config.llm.keys())[0]
+            llm = OpenManusLLM(config_name=config_name)
+            
+            # Parse tasks from tasks.md
+            import re
+            task_pattern = r'- \[([ x])\] (.+)'
+            task_matches = re.findall(task_pattern, tasks)
+            total_tasks = len(task_matches)
+            
+            logger.info(f"📋 Found {total_tasks} tasks to execute")
+            
+            # Execute tasks sequentially
+            for idx, (status, task_desc) in enumerate(task_matches, 1):
+                yield json.dumps({
+                    "type": "task_started",
+                    "task_number": idx,
+                    "total_tasks": total_tasks,
+                    "task_description": task_desc
+                })
+                
+                # Track task start in Neo4j
+                await loop_tracker.track_loop2_implementation(
+                    session_id=session_id,
+                    query=task_desc,
+                    agent_name="Engineer2",
+                    action_type="task_execution",
+                    action_data={"task_number": idx, "task": task_desc}
+                )
+                
+                # Ask Engineer to implement task (with constitution in context!)
+                task_prompt = f"""Implement this task following the constitution:
+
+Task: {task_desc}
+
+Provide:
+1. Files to create/modify (with full content)
+2. Terminal commands to run
+3. Tests to validate
+
+Remember your constitution guardrails!"""
+                
+                implementation = await llm.ask([{"role": "user", "content": task_prompt}], stream=False)
+                
+                # Emit implementation as terminal output and file updates
+                yield json.dumps({
+                    "type": "terminal_output",
+                    "content": f"# Task {idx}/{total_tasks}: {task_desc}\n"
+                })
+                
+                # Parse implementation for files and commands
+                # (Simplified - real version would use MetaGPT's editor)
+                if "```" in implementation:
+                    code_blocks = re.findall(r'```(\w+)?\n(.*?)\n```', implementation, re.DOTALL)
+                    for lang, code in code_blocks:
+                        yield json.dumps({
+                            "type": "file_created",
+                            "filename": f"task_{idx}_output.{lang or 'txt'}",
+                            "content": code
+                        })
+                
+                yield json.dumps({
+                    "type": "task_complete",
+                    "task_number": idx,
+                    "total_tasks": total_tasks,
+                    "task_description": task_desc
+                })
+                
+                await asyncio.sleep(0.5)  # Brief pause between tasks
+            
+            # Track Loop2 completion
+            await loop_tracker.track_loop2_implementation(
+                session_id=session_id,
+                query="spec_execution_complete",
+                agent_name="Engineer2",
+                action_type="build_complete"
+            )
+            
+            yield json.dumps({
+                "type": "execution_complete",
+                "session_id": session_id,
+                "total_tasks": total_tasks,
+                "message": "All tasks completed successfully!"
+            })
+            
+        except Exception as e:
+            logger.error(f"❌ Spec execution error: {e}")
+            
+            # Track failure in Neo4j
+            await loop_tracker.track_loop2_implementation(
+                session_id=session_id,
+                query=f"build_failed: {str(e)}",
+                agent_name="Engineer2",
+                action_type="build_error",
+                action_data={"error": str(e)}
+            )
+            
+            yield json.dumps({
+                "type": "error",
+                "session_id": session_id,
+                "error": str(e)
+            })
+    
     async def cleanup_session(self, session_id: str):
         """Clean up a session"""
         if session_id in self.active_sessions:

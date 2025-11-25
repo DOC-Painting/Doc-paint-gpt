@@ -31,6 +31,9 @@ class SequentialSession(BaseModel):
     thoughts: List[Dict[str, Any]]
 
 
+# In-memory storage for sessions
+# NOTE: This data is lost when the server restarts. 
+# For production, use Redis, Postgres, or Neo4j.
 _sequential_sessions: Dict[str, SequentialSession] = {}
 
 @router.get("/api/sequential_thinking")
@@ -78,25 +81,25 @@ async def sequential_thinking_instructions():
                         "thought": "First, I need to navigate to the target website and analyze its structure",
                         "thought_number": 1,
                         "total_thoughts": 4,
-                        "next_thought_needed": true
+                        "next_thought_needed": True  # Fixed: Python boolean
                     },
                     {
                         "thought": "Based on the page structure, I'll need to extract data from multiple sections using different selectors",
                         "thought_number": 2,
                         "total_thoughts": 4,
-                        "next_thought_needed": true
+                        "next_thought_needed": True  # Fixed: Python boolean
                     },
                     {
                         "thought": "I'll implement error handling for missing elements and rate limiting",
                         "thought_number": 3,
                         "total_thoughts": 4,
-                        "next_thought_needed": true
+                        "next_thought_needed": True  # Fixed: Python boolean
                     },
                     {
                         "thought": "Finally, I'll format the extracted data and save it to a structured file",
                         "thought_number": 4,
                         "total_thoughts": 4,
-                        "next_thought_needed": false
+                        "next_thought_needed": False  # Fixed: Python boolean
                     }
                 ]
             }
@@ -127,10 +130,12 @@ async def sequential_thinking_instructions():
 @router.post("/api/sequential-thinking/execute")
 async def execute_sequential_thinking(payload: SequentialThinkingPayload):
     """Record a sequential thinking step and return session context."""
+    # Use provided session_id or generate a new one
     session_id = payload.session_id or str(uuid.uuid4())
     session = _sequential_sessions.get(session_id)
     now = datetime.now()
 
+    # Initialize new session if it doesn't exist
     if not session:
         session = SequentialSession(
             session_id=session_id,
@@ -141,7 +146,9 @@ async def execute_sequential_thinking(payload: SequentialThinkingPayload):
         )
         _sequential_sessions[session_id] = session
 
-    session.goal = payload.goal or session.goal
+    # Update session metadata
+    if payload.goal:
+        session.goal = payload.goal
     session.last_activity = now
 
     thought_entry = {
@@ -168,6 +175,6 @@ async def execute_sequential_thinking(payload: SequentialThinkingPayload):
             "goal": session.goal,
             "created_at": session.created_at.isoformat(),
             "last_activity": session.last_activity.isoformat(),
-            "recent_thoughts": session.thoughts[-5:]
+            "recent_thoughts": session.thoughts[-5:] # Return last 5 thoughts for context window efficiency
         }
     }

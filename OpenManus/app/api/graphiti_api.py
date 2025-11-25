@@ -90,6 +90,7 @@ def get_graphiti():
                 )
             
             # Initialize LLM client for entity extraction
+            # Try environment variables first, then fall back to OpenManus config
             llm_api_key = _get_first_env_value(
                 "OPENAI_API_KEY",
                 "OPENROUTER_API_KEY",
@@ -97,13 +98,27 @@ def get_graphiti():
                 "HUGGINGFACE_API_KEY"
             )
 
+            # Load default LLM configuration from OpenManus config (deepseek/openai-compatible)
+            from app.config import config
+            default_llm = None
+            try:
+                # config.llm is a dict[str, LLMSettings]; use the "default" entry
+                default_llm = config.llm.get("default")
+            except Exception as cfg_err:
+                logger.error(f"[33m[1m⚠️ Failed to read default LLM config for Graphiti: {cfg_err}[0m")
+
+            # Fallback to config if no env var set
+            if not llm_api_key and default_llm is not None:
+                llm_api_key = default_llm.api_key
+                logger.info("Using API key from config.llm['default'] for Graphiti")
+
             if not llm_api_key:
                 raise HTTPException(
                     status_code=500,
                     detail=(
                         "LLM API key is required for Graphiti. Set one of: "
                         "OPENAI_API_KEY, OPENROUTER_API_KEY, HF_API_KEY, "
-                        "HUGGINGFACE_API_KEY."
+                        "HUGGINGFACE_API_KEY or configure in config file."
                     )
                 )
 
@@ -114,6 +129,11 @@ def get_graphiti():
                 "HUGGINGFACE_API_BASE"
             )
 
+            # Fallback to config for base URL
+            if not llm_base_url and default_llm is not None:
+                llm_base_url = default_llm.base_url
+                logger.info("Using base URL from config.llm['default'] for Graphiti")
+
             llm_model = _get_first_env_value(
                 "GRAPHITI_LLM_MODEL",
                 "OPENROUTER_MODEL",
@@ -121,6 +141,11 @@ def get_graphiti():
                 "HF_MODEL",
                 "HUGGINGFACE_MODEL"
             )
+
+            # Fallback to config for model
+            if not llm_model and default_llm is not None:
+                llm_model = default_llm.model
+                logger.info("Using model from config.llm['default'] for Graphiti")
 
             llm_temperature = _get_first_env_value("GRAPHITI_LLM_TEMPERATURE")
             temperature_value: Optional[float] = None
@@ -135,6 +160,16 @@ def get_graphiti():
                     status_code=500,
                     detail="Graphiti LLMConfig unavailable; ensure graphiti-core is installed."
                 )
+
+            # Ensure downstream OpenAI-compatible clients (inside graphiti-core) also see
+            # credentials via standard environment variables. Some versions of the
+            # OpenAI client ignore passed api_key and rely solely on env.
+            if llm_api_key:
+                os.environ.setdefault("OPENAI_API_KEY", llm_api_key)
+            if llm_base_url:
+                os.environ.setdefault("OPENAI_API_BASE", llm_base_url)
+            if llm_model:
+                os.environ.setdefault("OPENAI_MODEL", llm_model)
 
             llm_config = LLMConfig(
                 api_key=llm_api_key,

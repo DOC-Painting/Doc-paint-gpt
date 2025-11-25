@@ -9,6 +9,7 @@ from app.tool.str_replace_editor import StrReplaceEditor
 from app.tool.terminate import Terminate
 from app.tool.tool_collection import ToolCollection
 from app.tool.web_search import WebSearch
+from app.tool.youtube_tool import YouTubeTool
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ __all__ = [
     "Terminate",
     "StrReplaceEditor",
     "WebSearch",
+    "YouTubeTool",
     "ToolCollection",
     "CreateChatCompletion",
     "PlanningTool",

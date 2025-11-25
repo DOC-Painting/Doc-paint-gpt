@@ -26,6 +26,8 @@ class EnhancedResearchResponse(BaseModel):
     research_methods: list = []
     visual_analysis: Optional[str] = None
     build_handoff_available: bool = False
+    # Optional structured data-understanding packet from the research TASK loop
+    structured_synthesis: Optional[dict] = None
 
 async def process_enhanced_research(message: str, session_id: Optional[str] = None) -> dict:
     """
@@ -66,6 +68,7 @@ async def process_enhanced_research(message: str, session_id: Optional[str] = No
                 "research_methods": research_methods,
                 "visual_analysis": visual_analysis,
                 "build_handoff_available": build_handoff_available,
+                "structured_synthesis": research_result.get("structured_synthesis"),
                 "session_info": {
                     "session_id": session_id or f"session_{int(datetime.now().timestamp())}",
                     "research_plan": agent_state.get("research_plan", []),

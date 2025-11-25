@@ -169,10 +169,10 @@ class BrowserStateStream:
         """
         try:
             # Import here to avoid circular dependencies
-            from app.tool.browser_use_tool import BrowserUseTool
+            from app.tool.browser_use_tool import get_browser_use_tool
             
-            # Get the browser instance
-            browser_tool = BrowserUseTool()
+            # Get the singleton browser instance
+            browser_tool = get_browser_use_tool("BrowserStateStream.poll_browser_state")
             context = await browser_tool.get_browser_context()
             page = await context.get_current_page()
             
@@ -244,10 +244,11 @@ async def stream_browser_state(interval: float = 2.0):
 async def get_browser_state_full():
     """Get single comprehensive browser state snapshot."""
     try:
+        logger.info("📡 GET /browser/state/full - Acquiring browser instance")
         state_stream = BrowserStateStream()
-        from app.tool.browser_use_tool import BrowserUseTool
+        from app.tool.browser_use_tool import get_browser_use_tool
         
-        browser_tool = BrowserUseTool()
+        browser_tool = get_browser_use_tool("/browser/state/full")
         context = await browser_tool.get_browser_context()
         page = await context.get_current_page()
         
@@ -273,9 +274,10 @@ async def get_browser_state_full():
 async def get_metadata_only():
     """Get just page metadata (fast endpoint)."""
     try:
-        from app.tool.browser_use_tool import BrowserUseTool
+        logger.info("📡 GET /browser/state/metadata - Acquiring browser instance")
+        from app.tool.browser_use_tool import get_browser_use_tool
         
-        browser_tool = BrowserUseTool()
+        browser_tool = get_browser_use_tool("/browser/state/metadata")
         context = await browser_tool.get_browser_context()
         page = await context.get_current_page()
         
@@ -294,9 +296,10 @@ async def get_metadata_only():
 async def get_elements_only():
     """Get just interactive elements (useful for agent decision-making)."""
     try:
-        from app.tool.browser_use_tool import BrowserUseTool
+        logger.info("📡 GET /browser/state/elements - Acquiring browser instance")
+        from app.tool.browser_use_tool import get_browser_use_tool
         
-        browser_tool = BrowserUseTool()
+        browser_tool = get_browser_use_tool("/browser/state/elements")
         context = await browser_tool.get_browser_context()
         page = await context.get_current_page()
         
@@ -308,4 +311,90 @@ async def get_elements_only():
         
     except Exception as e:
         logger.error(f"Failed to get elements: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/browser/annotated-screenshot")
+async def get_annotated_screenshot():
+    """Get numbered screenshot with element overlays for visual grounding."""
+    try:
+        logger.info("📡 GET /browser/annotated-screenshot - Acquiring browser instance")
+        from app.api.visual_grounding import VisualGroundingAnnotator
+        from app.tool.browser_use_tool import get_browser_use_tool
+        
+        browser_tool = get_browser_use_tool("/browser/annotated-screenshot")
+        context = await browser_tool.get_browser_context()
+        page = await context.get_current_page()
+        
+        if not page:
+            raise HTTPException(status_code=404, detail="No active page")
+        
+        # Create CDP session for visual grounding
+        cdp_session = await page.context.new_cdp_session(page)
+        
+        annotator = VisualGroundingAnnotator()
+        result = await annotator.create_annotated_screenshot(cdp_session)
+        
+        await cdp_session.detach()
+        
+        if result.get("success"):
+            return result
+        else:
+            raise HTTPException(status_code=500, detail=result.get("error", "Failed to create annotated screenshot"))
+            
+    except Exception as e:
+        logger.error(f"Failed to get annotated screenshot: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/browser/vision-context")
+async def get_vision_context():
+    """Get comprehensive vision context combining visual and semantic page information."""
+    try:
+        logger.info("📡 GET /browser/vision-context - Acquiring browser instance")
+        from app.api.visual_grounding import create_vision_context
+        from app.tool.browser_use_tool import get_browser_use_tool
+        
+        browser_tool = get_browser_use_tool("/browser/vision-context")
+        context = await browser_tool.get_browser_context()
+        page = await context.get_current_page()
+        
+        if not page:
+            raise HTTPException(status_code=404, detail="No active page")
+        
+        # Create CDP session for visual grounding
+        cdp_session = await page.context.new_cdp_session(page)
+        
+        # Create a mock cdp_client with tool_map for the visual grounding functions
+        class MockCDPClient:
+            def __init__(self, session):
+                self.tool_map = {}
+                self.session = session
+                
+        cdp_client = MockCDPClient(cdp_session)
+        
+        # Add the actual tools the visual grounding functions need
+        from app.tool.mcp_tools import get_mcp_tools
+        mcp_tools = await get_mcp_tools()
+        
+        for tool in mcp_tools:
+            if "chrome-devtools" in tool.get("name", ""):
+                cdp_client.tool_map[tool["name"]] = type('Tool', (), {
+                    'execute': lambda self, **kwargs: type('Result', (), {
+                        'error': None,
+                        'output': "mock_output"
+                    })()
+                })()
+        
+        vision_context = await create_vision_context(cdp_client)
+        
+        await cdp_session.detach()
+        
+        if vision_context.get("success") is not False:
+            return vision_context
+        else:
+            raise HTTPException(status_code=500, detail=vision_context.get("error", "Failed to create vision context"))
+            
+    except Exception as e:
+        logger.error(f"Failed to get vision context: {e}")
         raise HTTPException(status_code=500, detail=str(e))

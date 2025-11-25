@@ -2,24 +2,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, ClassVar, Dict, Optional
 
-from daytona import Daytona, DaytonaConfig, Sandbox, SandboxState
+from daytona import Sandbox, SandboxState
 from pydantic import Field
 
 from app.config import config
-from app.daytona.sandbox import create_sandbox, start_supervisord_session
+from app.daytona.sandbox import create_sandbox, start_supervisord_session, daytona
 from app.tool.base import BaseTool
 from app.utils.files_utils import clean_path
 from app.utils.logger import logger
-
-
-# load_dotenv()
-daytona_settings = config.daytona
-daytona_config = DaytonaConfig(
-    api_key=daytona_settings.daytona_api_key,
-    server_url=daytona_settings.daytona_server_url,
-    target=daytona_settings.daytona_target,
-)
-daytona = Daytona(daytona_config)
 
 
 @dataclass
@@ -71,33 +61,41 @@ class SandboxToolsBase(BaseTool):
     async def _ensure_sandbox(self) -> Sandbox:
         """Ensure we have a valid sandbox instance, retrieving it from the project if needed."""
         if self._sandbox is None:
-            # Get or start the sandbox
-            try:
-                self._sandbox = create_sandbox(password=config.daytona.VNC_password)
-                # Log URLs if not already printed
-                if not SandboxToolsBase._urls_printed:
-                    vnc_link = self._sandbox.get_preview_link(6080)
-                    website_link = self._sandbox.get_preview_link(8080)
+            # Check if we should use Daytona or Local Sandbox
+            if config.sandbox.use_sandbox and config.daytona.daytona_api_key:
+                # Use Daytona
+                try:
+                    self._sandbox = create_sandbox(password=config.daytona.VNC_password)
+                    # Log URLs if not already printed
+                    if not SandboxToolsBase._urls_printed:
+                        vnc_link = self._sandbox.get_preview_link(6080)
+                        website_link = self._sandbox.get_preview_link(8080)
 
-                    vnc_url = (
-                        vnc_link.url if hasattr(vnc_link, "url") else str(vnc_link)
-                    )
-                    website_url = (
-                        website_link.url
-                        if hasattr(website_link, "url")
-                        else str(website_link)
-                    )
+                        vnc_url = (
+                            vnc_link.url if hasattr(vnc_link, "url") else str(vnc_link)
+                        )
+                        website_url = (
+                            website_link.url
+                            if hasattr(website_link, "url")
+                            else str(website_link)
+                        )
 
-                    print("\033[95m***")
-                    print(f"VNC URL: {vnc_url}")
-                    print(f"Website URL: {website_url}")
-                    print("***\033[0m")
-                    SandboxToolsBase._urls_printed = True
-            except Exception as e:
-                logger.error(f"Error retrieving or starting sandbox: {str(e)}")
-                raise e
+                        print("\033[95m***")
+                        print(f"VNC URL: {vnc_url}")
+                        print(f"Website URL: {website_url}")
+                        print("***\033[0m")
+                        SandboxToolsBase._urls_printed = True
+                except Exception as e:
+                    logger.error(f"Error retrieving or starting sandbox: {str(e)}")
+                    raise e
+            else:
+                # Use Local Sandbox
+                from app.daytona.local_sandbox import create_local_sandbox
+                self._sandbox = create_local_sandbox()
+                
         else:
-            if (
+            # Existing sandbox logic (only relevant for Daytona objects)
+            if hasattr(self._sandbox, "state") and (
                 self._sandbox.state == SandboxState.ARCHIVED
                 or self._sandbox.state == SandboxState.STOPPED
             ):

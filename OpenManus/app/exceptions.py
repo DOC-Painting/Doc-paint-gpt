@@ -1,13 +1,15 @@
+class TokenLimitExceeded(Exception):
+    """Raised when token limits are exceeded."""
+    pass
+
+
 class ToolError(Exception):
-    """Raised when a tool encounters an error."""
-
-    def __init__(self, message):
-        self.message = message
+    """Raised when a tool execution fails."""
+    pass
 
 
-class OpenManusError(Exception):
-    """Base exception for all OpenManus errors"""
-
-
-class TokenLimitExceeded(OpenManusError):
-    """Exception raised when the token limit is exceeded"""
+class HumanInputRequired(Exception):
+    """Raised when a tool requires human input to proceed."""
+    def __init__(self, question: str):
+        self.question = question
+        super().__init__(f"Human input required: {question}")

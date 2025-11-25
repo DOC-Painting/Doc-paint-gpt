@@ -29,7 +29,7 @@ Example:
 2. ACTIONS: You can specify multiple actions in the list to be executed in sequence. But always specify only one action name per item. Use maximum {{max_actions}} actions per sequence.
 Common action sequences:
 - Form filling: [{{"input_text": {{"index": 1, "text": "username"}}}}, {{"input_text": {{"index": 2, "text": "password"}}}}, {{"click_element": {{"index": 3}}}}]
-- Navigation and extraction: [{{"go_to_url": {{"url": "https://example.com"}}}}, {{"extract_content": {{"goal": "extract the names"}}}}]
+- Navigation: [{{"go_to_url": {{"url": "https://example.com"}}}}] (this browser agent focuses on navigation and interaction; content extraction is handled by separate tools)
 - Actions are executed in the given order
 - If the page changes after an action, the sequence is interrupted and you get the new state.
 - Only provide the action sequence until an action which changes the page state significantly.
@@ -68,7 +68,7 @@ Common action sequences:
 - Keep track of the status and subresults in the memory.
 
 9. Extraction:
-- If your task is to find information - call extract_content on the specific pages to get and store the information.
+- If your task is to find information, focus on navigating to the right pages and exposing the relevant content visually. Actual text extraction is handled by separate tools outside this browser agent.
 Your responses must be always JSON with the specified format.
 """
 
@@ -86,11 +86,119 @@ For browser interactions:
 - To navigate: browser_use with action="go_to_url", url="..."
 - To click: browser_use with action="click_element", index=N
 - To type: browser_use with action="input_text", index=N, text="..."
-- To extract: browser_use with action="extract_content", goal="..."
 - To scroll: browser_use with action="scroll_down" or "scroll_up"
+  (text extraction is performed by dedicated tools like crawl4ai, not inside browser_use)
 
 Consider both what's visible and what might be beyond the current viewport.
 Be methodical - remember your progress and what you've learned so far.
 
 If you want to stop the interaction at any point, use the `terminate` tool/function call.
 """
+
+# ==============================================================================
+# BROWSER_USE TOOL USAGE - For agents calling the browser_use tool
+# ==============================================================================
+
+BROWSER_USE_TOOL_USAGE = """
+## Browser Use Tool - Usage Guide
+
+The `browser_use` tool provides automated web interaction capabilities. Call it with a single action per invocation.
+
+### Available Actions
+
+**1. go_to_url** - Navigate to a URL
+```json
+{"action": "go_to_url", "url": "https://example.com"}
+```
+
+**2. click_element** - Click an element by its highlight index
+```json
+{"action": "click_element", "index": 5}
+```
+*Note: Use the numeric index from the page overlay, not CSS selectors*
+
+**3. input_text** - Type text into an input field
+```json
+{"action": "input_text", "index": 3, "text": "search query"}
+```
+
+**4. scroll_down** - Scroll the page down
+```json
+{"action": "scroll_down"}
+```
+
+**5. scroll_up** - Scroll the page up
+```json
+{"action": "scroll_up"}
+```
+
+**6. Content extraction (via crawl4ai and other tools)**  
+Content extraction is **not** performed inside `browser_use` in this environment.  
+After you have navigated to the correct page with `browser_use`, a separate `crawl4ai` tool (or other extraction tools) is responsible for extracting text content as markdown.
+
+*Critical: Vision screenshots show LAYOUT but NOT TEXT. Rely on crawl4ai (or other dedicated extraction tools) for actual text content, not browser_use.*
+
+**7. done** - Signal task completion
+```json
+{"action": "done", "text": "Successfully completed the research task", "success": true}
+```
+
+### Critical Rules
+
+❌ **NEVER DO:**
+- Call the deprecated `extract_content` action inside browser_use (content extraction is handled by crawl4ai and other dedicated tools)
+- Try to import browser_use modules or classes
+- Use CSS selectors (use numeric indexes from page overlay)
+- Chain multiple actions in one call (browser_use executes them internally)
+
+✅ **ALWAYS DO:**
+- Call browser_use with one `action` parameter per invocation for navigation and interaction
+- Use `crawl4ai` (or other extraction tools) after navigation to get text data
+- Use element `index` numbers from the highlighted page overlay
+- Check the result before deciding the next action
+
+### Common Workflows
+
+**Web Search & Content Extraction:**
+```
+1. browser_use({"action": "go_to_url", "url": "https://google.com"})
+2. browser_use({"action": "input_text", "index": 1, "text": "task management apps"})
+3. browser_use({"action": "click_element", "index": 2})  # Search button
+4. crawl4ai({"urls": ["<current_page_url>"]})  # Extract top search results
+5. browser_use({"action": "click_element", "index": 10})  # First result
+6. crawl4ai({"urls": ["<current_page_url>"]})  # Extract main features and pricing
+```
+
+**Form Filling:**
+```
+1. browser_use({"action": "go_to_url", "url": "https://example.com/signup"})
+2. browser_use({"action": "input_text", "index": 1, "text": "john@example.com"})
+3. browser_use({"action": "input_text", "index": 2, "text": "SecurePass123"})
+4. browser_use({"action": "click_element", "index": 3})  # Submit button
+```
+
+**Page Exploration:**
+```
+1. browser_use({"action": "go_to_url", "url": "https://example.com"})
+2. browser_use({"action": "scroll_down"})  # Load more content
+3. crawl4ai({"urls": ["<current_page_url>"]})  # Extract all visible product categories
+4. browser_use({"action": "click_element", "index": 15})  # Navigate to category
+```
+
+### Error Handling
+
+If browser_use returns an error:
+- **"Element not found"** → Page may have loaded slowly, try scrolling or waiting
+- **"Invalid index"** → Use the correct numeric index from page overlay
+- **"Navigation timeout"** → URL may be incorrect or site is down, try alternative
+- **Module import error** → You're trying to use browser_use internals directly - just call the tool
+
+### Tips for Success
+
+1. **Always extract after navigation**: Screenshots show layout, not text content
+2. **Be specific in extraction goals**: "Extract pricing plans" not just "extract content"
+3. **One action at a time**: Let browser_use handle action sequencing internally
+4. **Use indexes from overlays**: The numeric badges on page elements
+5. **Handle popups**: Accept or dismiss cookie/popup dialogs before proceeding
+"""
+

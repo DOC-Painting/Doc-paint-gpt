@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
 import { AttachAddon } from 'xterm-addon-attach';
@@ -30,19 +30,27 @@ export default function TerminalTab() {
   const [searchQuery, setSearchQuery] = useState('');
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
 
-  const themes = {
+  const themes = useMemo(() => ({
     dark: {
-      background: '#0a0f1e',
-      foreground: '#e2e8f0',
-      cursor: '#14b8a6',
-      black: '#1e293b',
-      red: '#ef4444',
-      green: '#10b981',
-      yellow: '#f59e0b',
-      blue: '#3b82f6',
-      magenta: '#a855f7',
-      cyan: '#14b8a6',
-      white: '#f1f5f9',
+      background: '#030712',
+      foreground: '#94f7ff',
+      cursor: '#33ffe0',
+      black: '#020617',
+      red: '#ff5f72',
+      green: '#4df3a3',
+      yellow: '#f6f7a1',
+      blue: '#64b5ff',
+      magenta: '#cb8efa',
+      cyan: '#33ffe0',
+      white: '#f8fafc',
+      brightBlack: '#0f172a',
+      brightRed: '#ff8090',
+      brightGreen: '#6fffc1',
+      brightYellow: '#fff7b1',
+      brightBlue: '#82caff',
+      brightMagenta: '#e0a8ff',
+      brightCyan: '#6ffff0',
+      brightWhite: '#ffffff',
     },
     light: {
       background: '#ffffff',
@@ -57,7 +65,7 @@ export default function TerminalTab() {
       cyan: '#00cdcd',
       white: '#e5e5e5',
     },
-  };
+  }), []);
 
   const cleanup = useCallback(() => {
     if (reconnectTimeoutRef.current) {
@@ -167,6 +175,9 @@ export default function TerminalTab() {
         lineHeight: 1.2,
         convertEol: true,
         scrollback: 1500,
+        termName: 'xterm-256color',  // Match backend TERM setting
+        rows: 24,
+        cols: 80,
       });
       xtermRef.current = term;
 
@@ -246,42 +257,43 @@ export default function TerminalTab() {
   }, [reconnectAttempt, connectWebSocket]);
 
   return (
-    <div className="h-full flex flex-col bg-[#0a0f1e]">
-      <div className="flex-none bg-slate-900/50 px-4 py-2 text-sm text-slate-300 border-b border-slate-700/50 flex items-center justify-between">
+    <div className="h-full flex flex-col bg-[#030712] bg-[radial-gradient(circle_at_top,rgba(51,255,224,0.12),transparent_65%)]">
+      <div className="flex-none bg-slate-950/70 px-4 py-2 text-sm text-cyan-200 border-b border-cyan-500/20 flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <TerminalIcon className="w-4 h-4 text-teal-400" />
-          <span>Live Terminal - {status}</span>
+          <TerminalIcon className="w-4 h-4 text-cyan-300" />
+          <span className="tracking-[0.18em] uppercase text-[0.65rem]">Kali Session</span>
+          <span className="text-xs text-cyan-200/70 normal-case">{status}</span>
         </div>
         <div className="flex gap-2">
-          <button onClick={() => setShowSearch((prev) => !prev)} title="Search (Ctrl+F)" className="hover:text-white">
+          <button onClick={() => setShowSearch((prev) => !prev)} title="Search (Ctrl+F)" className="hover:text-cyan-100 transition-colors">
             <Search className="w-4 h-4" />
           </button>
-          <button onClick={toggleTheme} title="Toggle Theme" className="hover:text-white">
+          <button onClick={toggleTheme} title="Toggle Theme" className="hover:text-cyan-100 transition-colors">
             <Palette className="w-4 h-4" />
           </button>
-          <button onClick={toggleFullscreen} title="Fullscreen" className="hover:text-white">
+          <button onClick={toggleFullscreen} title="Fullscreen" className="hover:text-cyan-100 transition-colors">
             {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
           {(status.includes('Failed') || status.includes('error')) && (
-            <button onClick={handleManualReconnect} className="text-red-400 hover:text-red-300 px-2" title="Reconnect terminal">
+            <button onClick={handleManualReconnect} className="text-rose-400 hover:text-rose-200 px-2 font-medium" title="Reconnect terminal">
               Reconnect
             </button>
           )}
         </div>
       </div>
       {showSearch && (
-        <div className="flex-none p-2 bg-slate-800">
+        <div className="flex-none p-2 bg-slate-900/80 border-b border-cyan-500/15">
           <input
             type="text"
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
             placeholder="Search terminal..."
-            className="w-full p-1 bg-slate-700 text-white rounded"
+            className="w-full p-1 bg-slate-950 text-cyan-100 border border-cyan-400/30 rounded focus:outline-none focus:border-cyan-300"
             autoFocus
           />
         </div>
       )}
-      <div ref={terminalRef} className="flex-1 p-2 w-full h-full overflow-hidden" />
+      <div ref={terminalRef} className="flex-1 p-2 w-full h-full overflow-hidden bg-[linear-gradient(rgba(51,255,224,0.06)_1px,transparent_1px),linear-gradient(90deg,rgba(51,255,224,0.04)_1px,transparent_1px)] bg-[size:100%_18px,18px_100%]" />
     </div>
   );
 }

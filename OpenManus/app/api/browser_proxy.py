@@ -70,20 +70,29 @@ async def execute_browser_action(request: BrowserActionRequest):
         elif action == "click_element":
             if "index" not in params:
                 raise HTTPException(status_code=400, detail="Missing 'index' parameter for click_element action")
-            result = await browser_service.click_element(params["index"])
-            result["tip"] = "Clicks via Rango index; follow with screenshot check."
+            iframe_selector = params.get("iframe_selector")
+            result = await browser_service.click_element(params["index"], iframe_selector=iframe_selector)
+            if iframe_selector:
+                result["tip"] = f"Clicked element inside iframe '{iframe_selector}'; follow with screenshot check."
+            else:
+                result["tip"] = "Clicks via Rango index; follow with screenshot check."
         
         elif action == "input_text":
             if "text" not in params:
                 raise HTTPException(status_code=400, detail="Missing 'text' parameter for input_text action")
             selector = params.get("selector")
             index = params.get("index")
+            iframe_selector = params.get("iframe_selector")
             result = await browser_service.input_text(
                 selector=selector,
                 index=index,
-                text=params["text"]
+                text=params["text"],
+                iframe_selector=iframe_selector
             )
-            result["tip"] = "Fill inputs with selectors or Rango index, then proceed."
+            if iframe_selector:
+                result["tip"] = f"Filled input inside iframe '{iframe_selector}', then proceed."
+            else:
+                result["tip"] = "Fill inputs with selectors or Rango index, then proceed."
         
         elif action == "send_keys":
             if "keys" not in params:
@@ -123,6 +132,38 @@ async def execute_browser_action(request: BrowserActionRequest):
             result = await browser_service.web_search(params["query"])
             result["tip"] = "Performs Google search, returns top results summary."
         
+        elif action == "youtube_search":
+            if "query" not in params:
+                raise HTTPException(status_code=400, detail="Missing 'query' parameter for youtube_search action")
+            result = await browser_service.youtube_search(params["query"])
+            result["tip"] = "Performs YouTube search, returns video results with thumbnails and transcripts."
+        
+        elif action == "get_youtube_transcript":
+            if "url" not in params:
+                raise HTTPException(status_code=400, detail="Missing 'url' parameter for get_youtube_transcript action")
+            result = await browser_service.get_youtube_transcript(params["url"])
+            result["tip"] = "Fetches full transcript from YouTube video URL."
+        
+        elif action == "get_console_errors":
+            include_warnings = params.get("include_warnings", False)
+            include_logs = params.get("include_logs", False)
+            result = await browser_service.get_console_errors(include_warnings, include_logs)
+            result["tip"] = "Critical for debugging failed JavaScript execution. Check this after execute_js failures."
+        
+        elif action == "clear_console_messages":
+            result = await browser_service.clear_console_messages()
+            result["tip"] = "Clear console history to start fresh debugging session."
+        
+        elif action == "block_resource_types":
+            if "types" not in params:
+                raise HTTPException(status_code=400, detail="Missing 'types' parameter for block_resource_types action")
+            result = await browser_service.block_resource_types(params["types"])
+            result["tip"] = "Speeds up research 2-5x by blocking images, CSS, ads. Use ['image', 'stylesheet'] for max speed."
+        
+        elif action == "unblock_resources":
+            result = await browser_service.unblock_resources()
+            result["tip"] = "Restore normal resource loading after blocking."
+        
         elif action == "wait":
             if "seconds" not in params:
                 raise HTTPException(status_code=400, detail="Missing 'seconds' parameter for wait action")
@@ -140,7 +181,14 @@ async def execute_browser_action(request: BrowserActionRequest):
         elif action == "refresh":
             result = await browser_service.refresh()
             result["tip"] = "Reload page when DOM stale."
-        
+
+        elif action == "get_performance_metrics":
+            result = await browser_service.get_performance_metrics()
+            if result.get("success"):
+                result["tip"] = "Chrome DevTools metrics captured (Core Web Vitals, resources)."
+            else:
+                result["tip"] = "Chrome DevTools metrics unavailable; check browser readiness or permissions."
+
         elif action == "get_dropdown_options":
             selector = params.get("selector")
             index = params.get("index")
@@ -253,13 +301,21 @@ async def list_browser_tools():
             },
             {
                 "action": "click_element",
-                "description": "Click element by index",
-                "params": {"index": "integer (required)"}
+                "description": "Click element by index. Supports iFrames: if element is inside an iframe, provide iframe_selector.",
+                "params": {
+                    "index": "integer (required)",
+                    "iframe_selector": "string (optional, e.g., '#my-iframe' or 'iframe[name=\"content\"]')"
+                }
             },
             {
                 "action": "input_text",
-                "description": "Fill input fields by index",
-                "params": {"index": "integer (required)", "text": "string (required)"}
+                "description": "Fill input fields by index or selector. Supports iFrames: if element is inside an iframe, provide iframe_selector.",
+                "params": {
+                    "index": "integer (optional)",
+                    "selector": "string (optional)",
+                    "text": "string (required)",
+                    "iframe_selector": "string (optional, e.g., '#my-iframe' or 'iframe[name=\"content\"]')"
+                }
             },
             {
                 "action": "scroll_down",
@@ -300,6 +356,39 @@ async def list_browser_tools():
                 "action": "web_search",
                 "description": "Google search and auto-navigate to first result",
                 "params": {"query": "string (required)"}
+            },
+            {
+                "action": "youtube_search",
+                "description": "YouTube search for videos, tutorials, and demonstrations",
+                "params": {"query": "string (required)"}
+            },
+            {
+                "action": "get_youtube_transcript",
+                "description": "Extract full transcript from YouTube video URL",
+                "params": {"url": "string (required)"}
+            },
+            {
+                "action": "get_console_errors",
+                "description": "Get JavaScript console errors for debugging failed execute_js calls",
+                "params": {
+                    "include_warnings": "boolean (optional, default: false)",
+                    "include_logs": "boolean (optional, default: false)"
+                }
+            },
+            {
+                "action": "clear_console_messages",
+                "description": "Clear all stored console messages to start fresh debugging",
+                "params": {}
+            },
+            {
+                "action": "block_resource_types",
+                "description": "Block resource types (image, stylesheet, font, media) to speed up research 2-5x",
+                "params": {"types": "array of strings (required, e.g., ['image', 'stylesheet'])"}
+            },
+            {
+                "action": "unblock_resources",
+                "description": "Remove all resource blocking and restore normal loading",
+                "params": {}
             },
             {
                 "action": "wait",

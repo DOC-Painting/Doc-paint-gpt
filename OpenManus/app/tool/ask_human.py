@@ -18,4 +18,5 @@ class AskHuman(BaseTool):
     }
 
     async def execute(self, inquire: str) -> str:
-        return input(f"""Bot: {inquire}\n\nYou: """).strip()
+        from app.exceptions import HumanInputRequired
+        raise HumanInputRequired(inquire)

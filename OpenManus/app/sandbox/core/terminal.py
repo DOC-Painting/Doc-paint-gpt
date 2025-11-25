@@ -1,346 +1,138 @@
 """
-Asynchronous Docker Terminal
-
-This module provides asynchronous terminal functionality for Docker containers,
-allowing interactive command execution with timeout control.
+Sandbox Terminal Core
+Provides interfaces for interacting with the Docker sandbox terminal.
 """
-
-import asyncio
-import re
-import socket
-from typing import Dict, Optional, Tuple, Union
-
 import docker
-from docker import APIClient
-from docker.errors import APIError
-from docker.models.containers import Container
+import asyncio
+from typing import Dict, Any, Optional
+from app.logger import logger
+from app.services.terminal_service import get_terminal_service
 
-
-class DockerSession:
-    def __init__(self, container_id: str) -> None:
-        """Initializes a Docker session.
-
-        Args:
-            container_id: ID of the Docker container.
-        """
-        self.api = APIClient()
-        self.container_id = container_id
-        self.exec_id = None
-        self.socket = None
-
-    async def create(self, working_dir: str, env_vars: Dict[str, str]) -> None:
-        """Creates an interactive session with the container.
-
-        Args:
-            working_dir: Working directory inside the container.
-            env_vars: Environment variables to set.
-
-        Raises:
-            RuntimeError: If socket connection fails.
-        """
-        startup_command = [
-            "bash",
-            "-c",
-            f"cd {working_dir} && "
-            "PROMPT_COMMAND='' "
-            "PS1='$ ' "
-            "exec bash --norc --noprofile",
-        ]
-
-        exec_data = self.api.exec_create(
-            self.container_id,
-            startup_command,
-            stdin=True,
-            tty=True,
-            stdout=True,
-            stderr=True,
-            privileged=True,
-            user="root",
-            environment={**env_vars, "TERM": "dumb", "PS1": "$ ", "PROMPT_COMMAND": ""},
-        )
-        self.exec_id = exec_data["Id"]
-
-        socket_data = self.api.exec_start(
-            self.exec_id, socket=True, tty=True, stream=True, demux=True
-        )
-
-        if hasattr(socket_data, "_sock"):
-            self.socket = socket_data._sock
-            self.socket.setblocking(False)
-        else:
-            raise RuntimeError("Failed to get socket connection")
-
-        await self._read_until_prompt()
-
-    async def close(self) -> None:
-        """Cleans up session resources.
-
-        1. Sends exit command
-        2. Closes socket connection
-        3. Checks and cleans up exec instance
-        """
-        try:
-            if self.socket:
-                # Send exit command to close bash session
-                try:
-                    self.socket.sendall(b"exit\n")
-                    # Allow time for command execution
-                    await asyncio.sleep(0.1)
-                except:
-                    pass  # Ignore sending errors, continue cleanup
-
-                # Close socket connection
-                try:
-                    self.socket.shutdown(socket.SHUT_RDWR)
-                except:
-                    pass  # Some platforms may not support shutdown
-
-                self.socket.close()
-                self.socket = None
-
-            if self.exec_id:
-                try:
-                    # Check exec instance status
-                    exec_inspect = self.api.exec_inspect(self.exec_id)
-                    if exec_inspect.get("Running", False):
-                        # If still running, wait for it to complete
-                        await asyncio.sleep(0.5)
-                except:
-                    pass  # Ignore inspection errors, continue cleanup
-
-                self.exec_id = None
-
-        except Exception as e:
-            # Log error but don't raise, ensure cleanup continues
-            print(f"Warning: Error during session cleanup: {e}")
-
-    async def _read_until_prompt(self) -> str:
-        """Reads output until prompt is found.
-
-        Returns:
-            String containing output up to the prompt.
-
-        Raises:
-            socket.error: If socket communication fails.
-        """
-        buffer = b""
-        while b"$ " not in buffer:
-            try:
-                chunk = self.socket.recv(4096)
-                if chunk:
-                    buffer += chunk
-            except socket.error as e:
-                if e.errno == socket.EWOULDBLOCK:
-                    await asyncio.sleep(0.1)
-                    continue
-                raise
-        return buffer.decode("utf-8")
-
-    async def execute(self, command: str, timeout: Optional[int] = None) -> str:
-        """Executes a command and returns cleaned output.
-
-        Args:
-            command: Shell command to execute.
-            timeout: Maximum execution time in seconds.
-
-        Returns:
-            Command output as string with prompt markers removed.
-
-        Raises:
-            RuntimeError: If session not initialized or execution fails.
-            TimeoutError: If command execution exceeds timeout.
-        """
-        if not self.socket:
-            raise RuntimeError("Session not initialized")
-
-        try:
-            # Sanitize command to prevent shell injection
-            sanitized_command = self._sanitize_command(command)
-            full_command = f"{sanitized_command}\necho $?\n"
-            self.socket.sendall(full_command.encode())
-
-            async def read_output() -> str:
-                buffer = b""
-                result_lines = []
-                command_sent = False
-
-                while True:
-                    try:
-                        chunk = self.socket.recv(4096)
-                        if not chunk:
-                            break
-
-                        buffer += chunk
-                        lines = buffer.split(b"\n")
-
-                        buffer = lines[-1]
-                        lines = lines[:-1]
-
-                        for line in lines:
-                            line = line.rstrip(b"\r")
-
-                            if not command_sent:
-                                command_sent = True
-                                continue
-
-                            if line.strip() == b"echo $?" or line.strip().isdigit():
-                                continue
-
-                            if line.strip():
-                                result_lines.append(line)
-
-                        if buffer.endswith(b"$ "):
-                            break
-
-                    except socket.error as e:
-                        if e.errno == socket.EWOULDBLOCK:
-                            await asyncio.sleep(0.1)
-                            continue
-                        raise
-
-                output = b"\n".join(result_lines).decode("utf-8")
-                output = re.sub(r"\n\$ echo \$\$?.*$", "", output)
-
-                return output
-
-            if timeout:
-                result = await asyncio.wait_for(read_output(), timeout)
-            else:
-                result = await read_output()
-
-            return result.strip()
-
-        except asyncio.TimeoutError:
-            raise TimeoutError(f"Command execution timed out after {timeout} seconds")
-        except Exception as e:
-            raise RuntimeError(f"Failed to execute command: {e}")
-
-    def _sanitize_command(self, command: str) -> str:
-        """Sanitizes the command string to prevent shell injection.
-
-        Args:
-            command: Raw command string.
-
-        Returns:
-            Sanitized command string.
-
-        Raises:
-            ValueError: If command contains potentially dangerous patterns.
-        """
-
-        # Additional checks for specific risky commands
-        risky_commands = [
-            "rm -rf /",
-            "rm -rf /*",
-            "mkfs",
-            "dd if=/dev/zero",
-            ":(){:|:&};:",
-            "chmod -R 777 /",
-            "chown -R",
-        ]
-
-        for risky in risky_commands:
-            if risky in command.lower():
-                raise ValueError(
-                    f"Command contains potentially dangerous operation: {risky}"
-                )
-
-        return command
-
-
-class AsyncDockerizedTerminal:
-    def __init__(
-        self,
-        container: Union[str, Container],
-        working_dir: str = "/workspace",
-        env_vars: Optional[Dict[str, str]] = None,
-        default_timeout: int = 60,
-    ) -> None:
-        """Initializes an asynchronous terminal for Docker containers.
-
-        Args:
-            container: Docker container ID or Container object.
-            working_dir: Working directory inside the container.
-            env_vars: Environment variables to set.
-            default_timeout: Default command execution timeout in seconds.
-        """
+class SandboxTerminal:
+    """
+    A wrapper for executing commands in the sandbox.
+    
+    HYBRID MODE:
+    1. Execution: Uses ephemeral 'exec_run' for reliable status codes and output capturing (Agent needs this).
+    2. Display: Mirrors the command and output to the 'Shared Terminal' so the Human sees it happening.
+    """
+    
+    def __init__(self, container_name: str = "manus-sandbox"):
         self.client = docker.from_env()
-        self.container = (
-            container
-            if isinstance(container, Container)
-            else self.client.containers.get(container)
-        )
-        self.working_dir = working_dir
-        self.env_vars = env_vars or {}
-        self.default_timeout = default_timeout
-        self.session = None
+        self.container_name = container_name
+        self.terminal_service = get_terminal_service()
 
-    async def init(self) -> None:
-        """Initializes the terminal environment.
-
-        Ensures working directory exists and creates an interactive session.
-
-        Raises:
-            RuntimeError: If initialization fails.
+    async def execute(self, command: str, working_dir: str = "/workspace", hidden: bool = False) -> Dict[str, Any]:
         """
-        await self._ensure_workdir()
-
-        self.session = DockerSession(self.container.id)
-        await self.session.create(self.working_dir, self.env_vars)
-
-    async def _ensure_workdir(self) -> None:
-        """Ensures working directory exists in container.
-
-        Raises:
-            RuntimeError: If directory creation fails.
+        Execute a command and return the result.
+        Also streams the activity to the frontend terminal.
         """
         try:
-            await self._exec_simple(f"mkdir -p {self.working_dir}")
-        except APIError as e:
-            raise RuntimeError(f"Failed to create working directory: {e}")
+            container = self.client.containers.get(self.container_name)
+            
+            # 1. VISUAL: Type the command in the shared terminal
+            # We artificially inject the prompt and command so it looks like user input
+            if not hidden:
+                prompt_sim = f"\r\n\033[1;32mmanus@sandbox\033[0m:\033[1;34m{working_dir}\033[0m$ {command}\r\n"
+                await self.terminal_service.broadcast(prompt_sim)
+            
+            # 2. ACTUAL EXECUTION: Run properly to get return code
+            # We use low-level API to support streaming + exit code retrieval
+            exec_create = self.client.api.exec_create(
+                container.id,
+                cmd=f"bash -c 'cd {working_dir} && {command}'",
+                workdir=working_dir,
+            )
+            exec_id = exec_create['Id']
 
-    async def _exec_simple(self, cmd: str) -> Tuple[int, str]:
-        """Executes a simple command using Docker's exec_run.
+            stdout_acc = b""
+            stderr_acc = b""
+            loop = asyncio.get_running_loop()
 
-        Args:
-            cmd: Command to execute.
+            def stream_worker():
+                nonlocal stdout_acc, stderr_acc
+                # stream=True, demux=True returns generator of (stdout, stderr)
+                stream = self.client.api.exec_start(exec_id, stream=True, demux=True)
+                for out, err in stream:
+                    if out:
+                        stdout_acc += out
+                        if not hidden:
+                            text = out.decode('utf-8', errors='replace').replace('\n', '\r\n')
+                            asyncio.run_coroutine_threadsafe(
+                                self.terminal_service.broadcast(text), loop
+                            )
+                    if err:
+                        stderr_acc += err
+                        if not hidden:
+                            text = err.decode('utf-8', errors='replace').replace('\n', '\r\n')
+                            formatted_err = f"\033[31m{text}\033[0m" # Red color for errors
+                            asyncio.run_coroutine_threadsafe(
+                                self.terminal_service.broadcast(formatted_err), loop
+                            )
 
-        Returns:
-            Tuple of (exit_code, output).
+            # Run streaming in a separate thread to avoid blocking the event loop
+            await asyncio.to_thread(stream_worker)
+            
+            # Get exit code after stream finishes
+            inspect = self.client.api.exec_inspect(exec_id)
+            exit_code = inspect['ExitCode']
+            
+            stdout_str = stdout_acc.decode('utf-8', errors='replace')
+            stderr_str = stderr_acc.decode('utf-8', errors='replace')
+
+            return {
+                "exit_code": exit_code,
+                "output": stdout_str + stderr_str,
+                "stdout": stdout_str,
+                "stderr": stderr_str,
+                "success": exit_code == 0
+            }
+
+        except Exception as e:
+            logger.error(f"Sandbox execution failed: {e}")
+            error_msg = f"\r\nSystem Error: {str(e)}\r\n"
+            await self.terminal_service.broadcast(error_msg)
+            return {
+                "exit_code": -1,
+                "output": str(e),
+                "success": False
+            }
+
+# Maintain backward compatibility if other modules import these
+class DockerSession:
+    pass
+
+class AsyncDockerizedTerminal(SandboxTerminal):
+    """
+    Backward compatible wrapper for DockerSandbox.
+    Allows DockerSandbox to use the new SandboxTerminal logic while maintaining its interface.
+    """
+    def __init__(self, container_id: str, work_dir: str = "/workspace", env_vars: dict = None):
+        # Use the specific container ID provided by DockerSandbox
+        super().__init__(container_name=container_id)
+        self.work_dir = work_dir
+        self.env_vars = env_vars or {}
+
+    async def init(self):
         """
-        result = await asyncio.to_thread(
-            self.container.exec_run, cmd, environment=self.env_vars
-        )
-        return result.exit_code, result.output.decode("utf-8")
-
-    async def run_command(self, cmd: str, timeout: Optional[int] = None) -> str:
-        """Runs a command in the container with timeout.
-
-        Args:
-            cmd: Shell command to execute.
-            timeout: Maximum execution time in seconds.
-
-        Returns:
-            Command output as string.
-
-        Raises:
-            RuntimeError: If terminal not initialized.
+        Initialize connection. SandboxTerminal connects on demand, 
+        but we can verify the container exists here.
         """
-        if not self.session:
-            raise RuntimeError("Terminal not initialized")
+        try:
+            self.client.containers.get(self.container_name)
+        except Exception as e:
+            logger.error(f"AsyncDockerizedTerminal init failed: {e}")
+            raise
 
-        return await self.session.execute(cmd, timeout=timeout or self.default_timeout)
+    async def run_command(self, command: str, timeout: int = None):
+        """
+        Run command and return output string.
+        DockerSandbox expects just the output string (stdout+stderr).
+        """
+        result = await self.execute(command, working_dir=self.work_dir)
+        return result["output"]
 
-    async def close(self) -> None:
-        """Closes the terminal session."""
-        if self.session:
-            await self.session.close()
+    async def close(self):
+        """Cleanup resources."""
+        pass
 
-    async def __aenter__(self) -> "AsyncDockerizedTerminal":
-        """Async context manager entry."""
-        await self.init()
-        return self
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
-        """Async context manager exit."""
-        await self.close()

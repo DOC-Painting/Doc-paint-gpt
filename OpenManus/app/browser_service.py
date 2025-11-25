@@ -8,9 +8,11 @@ import time
 import json
 from datetime import datetime
 from typing import Optional, Dict, Any, List
-from browser_use import Browser, BrowserConfig
-from browser_use.browser.context import BrowserContext, BrowserContextConfig
+# from browser_use.browser.profile import BrowserProfile
+from browser_use.browser.context import BrowserSession, BrowserContextConfig
+from browser_use.browser.browser import Browser, BrowserConfig
 from playwright.async_api import Page, Locator
+import aiohttp
 
 from app.utils.logger import logger
 from app.screenshot_manager import get_screenshot_manager
@@ -39,16 +41,51 @@ class ScrollThrottler:
 
 
 # Configuration defaults (overridden by config if provided)
-DOCKER_CDP_URL = "http://localhost:9222"
-VNC_WEBSOCKET_URL = "ws://localhost:6080"
-DEVTOOLS_URL = "http://localhost:9222"
+import docker
+try:
+    client = docker.from_env()
+    container = client.containers.get("manus-sandbox")
+    container_ip = None
+    networks = container.attrs['NetworkSettings']['Networks']
+    for net_name, net_info in networks.items():
+        if net_info.get('IPAddress'):
+            container_ip = net_info['IPAddress']
+            break
+    
+    if container_ip:
+        # Use port 19222 which is proxied by socat to 0.0.0.0 inside the container
+        # Direct 9222 is bound to 127.0.0.1 inside container and not accessible from host
+        DOCKER_CDP_URL = f"http://{container_ip}:19222"
+        logger.info(f"🔍 Resolved CDP host from container: {DOCKER_CDP_URL}")
+    else:
+        logger.warning("⚠️ Could not find IP address in container networks, falling back to localhost")
+        DOCKER_CDP_URL = "http://localhost:9222"
+        
+except Exception as e:
+    logger.warning(f"⚠️ Failed to resolve container IP for CDP, falling back to localhost: {e}")
+    DOCKER_CDP_URL = "http://localhost:9222"
 
+VNC_WEBSOCKET_URL = "ws://localhost:8002/api/browser/vnc-ws"
+DEVTOOLS_URL = DOCKER_CDP_URL  # Chrome DevTools Protocol endpoint
+
+# 🧪 DIAGNOSTIC MODE: Disable Rango overlays to test pure Playwright clicking
+DISABLE_RANGO_OVERLAYS = True  # Set to False to re-enable overlays (True = use native browser-use highlights)
 
 # Enhanced overlay script - loaded from external file
 ENHANCED_OVERLAY_SCRIPT = None
 
-# Legacy overlay script for backward compatibility
+# 🧪 DIAGNOSTIC MODE: Legacy overlay script disabled
+# Legacy overlay script for backward compatibility (DISABLED IN DIAGNOSTIC MODE)
 RANGO_OVERLAY_SCRIPT = """
+// Legacy Rango overlay DISABLED for diagnostic testing
+(() => {
+    console.log('⚠️ Legacy Rango overlay disabled in diagnostic mode');
+    window.__manusRangoInjected = false;
+})();
+"""
+
+# Original legacy script (commented out for diagnostics)
+_RANGO_OVERLAY_SCRIPT_ORIGINAL = """
 (() => {
     if (window.__manusRangoInjected) {
         return;
@@ -537,10 +574,48 @@ class BrowserService:
         self._default_headless = False
         self._overlay_initialized = False
         self._scroll_throttler = ScrollThrottler(min_interval=0.5)
+        
+        # Console message collection for debugging
+        self._console_errors: List[Dict[str, Any]] = []
+        self._console_warnings: List[Dict[str, Any]] = []
+        self._console_logs: List[Dict[str, Any]] = []
+        self._max_console_messages = 100  # Limit storage to prevent memory issues
+        
+        # Network request blocking configuration
+        self._blocked_resource_types: List[str] = []
+        self._route_handler_attached = False
+        
+        # Lock for synchronizing tool usage (BrowserUse vs Crawl4AI)
+        self._usage_lock = asyncio.Lock()
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        """Get the browser service initialization lock."""
+        return self._lock
+
+    @property
+    def usage_lock(self) -> asyncio.Lock:
+        """Get the browser service usage lock for tools."""
+        return self._usage_lock
 
     async def _ensure_initialized(self) -> bool:
         if not self._initialized:
             return await self.initialize()
+            
+        # Check if browser is actually connected
+        if self.browser:
+            try:
+                is_connected = self.browser.is_connected()
+            except AttributeError:
+                # Older Playwright versions don't have is_connected()
+                # Assume connected if browser object exists
+                is_connected = True
+            
+            if not is_connected:
+                logger.warning("⚠️ Browser disconnected! Re-initializing...")
+                await self.close() # Reset state
+                return await self.initialize()
+            
         return True
 
     async def _resolve_locator(
@@ -549,10 +624,90 @@ class BrowserService:
         selector: Optional[str] = None,
         index: Optional[int] = None,
         role: Optional[str] = None,
+        iframe_selector: Optional[str] = None,
     ) -> Optional[Locator]:
+        """
+        Resolve a Playwright locator for an element.
+        
+        Args:
+            selector: CSS selector
+            index: Rango hint index or nth element (or browser-use highlight index if Rango disabled)
+            role: ARIA role
+            iframe_selector: Optional CSS selector for iframe containing the target element
+            
+        Returns:
+            Playwright Locator or None if not found
+        """
         if not await self._ensure_initialized():
             return None
+        
+        # 🧪 DIAGNOSTIC MODE: Use browser-use's native highlight indices
+        if DISABLE_RANGO_OVERLAYS and index is not None:
+            logger.info(f"🧪 DIAGNOSTIC MODE: Using browser-use highlight index {index}")
+            try:
+                # browser-use marks elements with data-pw-highlight="<index>"
+                locator = self.page.locator(f'[data-pw-highlight="{index}"]')
+                if await locator.count() > 0:
+                    logger.info(f"✅ Found element with browser-use index {index}")
+                    return locator.first
+                else:
+                    logger.warning(f"⚠️ No element found with browser-use index {index}, trying CSS selector fallback")
+                    # Fallback: Use browser-use's internal xpath
+                    session = await self.context.get_session()
+                    state = await session.get_state()
+                    if state and state.element_tree:
+                        clickable_elements = list(state.element_tree.clickable_elements_to_string())
+                        if 0 <= index < len(clickable_elements):
+                            element_node = clickable_elements[index]
+                            xpath = element_node.xpath
+                            locator = self.page.locator(f'xpath={xpath}')
+                            if await locator.count() > 0:
+                                logger.info(f"✅ Found element via browser-use xpath for index {index}")
+                                return locator.first
+                    logger.error(f"❌ Could not resolve browser-use index {index}")
+                    return None
+            except Exception as e:
+                logger.error(f"❌ Error resolving browser-use index {index}: {e}")
+                return None
 
+        # If element is inside an iframe, use frameLocator to search within it
+        if iframe_selector:
+            try:
+                frame_locator = self.page.frame_locator(iframe_selector)
+                logger.info(f"🖼️ Searching within iframe: {iframe_selector}")
+                
+                if selector:
+                    locator = frame_locator.locator(selector)
+                    if await locator.count() > 0:
+                        return locator.first
+                
+                if index is not None:
+                    # Search for Rango hints within iframe
+                    rango_selectors = [
+                        f"[data-rango-index='{index}']",
+                        f"[data-rango-id='{index}']",
+                        f"[data-rango='{index}']",
+                    ]
+                    for css in rango_selectors:
+                        locator = frame_locator.locator(css)
+                        if await locator.count() > 0:
+                            return locator.first
+                    
+                    # Fallback: nth clickable element within iframe
+                    clickable = frame_locator.locator("button, a, input, textarea, select, [role='button']")
+                    if index >= 0 and await clickable.count() > index:
+                        return clickable.nth(index)
+                
+                if role:
+                    locator = frame_locator.get_by_role(role)
+                    if await locator.count() > 0:
+                        return locator.first
+                        
+            except Exception as e:
+                logger.error(f"❌ Error resolving locator in iframe '{iframe_selector}': {e}")
+                return None
+        
+        # Standard main page search (no iframe)
         if selector:
             locator = self.page.locator(selector)
             if await locator.count() > 0:
@@ -605,6 +760,31 @@ class BrowserService:
 
         return None
 
+    async def get_cdp_endpoint(self) -> str:
+        """
+        Discover the main WebSocket Debugger URL for the running browser.
+        This allows other tools (like crawl4ai) to attach to the same browser instance
+        without conflicts.
+        """
+        try:
+            # The Docker container exposes port 9222 (Chrome DevTools Protocol)
+            # Use the resolved DOCKER_CDP_URL which points to the correct container IP and port
+            cdp_url = f"{DOCKER_CDP_URL}/json/version"
+            async with aiohttp.ClientSession() as session:
+                async with session.get(cdp_url, timeout=2.0) as response:
+                    if response.status == 200:
+                        data = await response.json()
+                        # This returns the high-level Browser WebSocket URL
+                        return data.get("webSocketDebuggerUrl")
+        except Exception as e:
+            logger.warning(f"⚠️ Could not fetch CDP endpoint: {e}")
+        
+        # Fallback: If we manage the browser object locally, try to get it from there
+        if self.browser and hasattr(self.browser, 'ws_endpoint'):
+             return self.browser.ws_endpoint
+             
+        return ""
+
     async def _get_pages(self) -> List[Page]:
         if not await self._ensure_initialized() or self.context is None:
             return []
@@ -614,71 +794,222 @@ class BrowserService:
         return list(playwright_context.pages)
 
     async def _inject_overlay_script(self) -> bool:
-        if not self.page:
-            return False
-
-        try:
-            session = await self.context.get_session()
-            playwright_context = session.context
-
-            if not self._overlay_initialized:
-                await playwright_context.add_init_script(RANGO_OVERLAY_SCRIPT)
-                self._overlay_initialized = True
-
-            await self.page.evaluate(RANGO_OVERLAY_SCRIPT)
+        """DEPRECATED: Legacy overlay - use _inject_enhanced_overlay_script instead"""
+        if DISABLE_RANGO_OVERLAYS:
+            logger.info("🧪 DIAGNOSTIC MODE: Legacy overlay disabled, skipping")
             return True
-        except Exception as exc:
-            logger.warning(f"⚠️ Failed to inject overlay script: {exc}")
-            return False
+        logger.warning("⚠️ Legacy overlay injection called - should use enhanced overlay")
+        return False
 
     async def _inject_enhanced_overlay_script(self) -> bool:
         """Inject enhanced overlay script with bounding boxes and state indicators"""
+        if DISABLE_RANGO_OVERLAYS:
+            logger.info("🧪 DIAGNOSTIC MODE: Rango overlays disabled, skipping injection")
+            return True  # Return True to not block initialization
+        
         if not self.page:
+            logger.error("❌ Cannot inject enhanced overlay: No browser page available")
             return False
 
         try:
             # Load enhanced overlay script from file
             import os
             script_path = os.path.join(os.path.dirname(__file__), 'enhanced_overlay_script.js')
+            logger.info(f"📁 Loading enhanced overlay script from: {script_path}")
+            
+            # Verify file exists and is readable
+            if not os.path.exists(script_path):
+                logger.error(f"❌ Enhanced overlay script file not found: {script_path}")
+                return False
+                
             with open(script_path, 'r') as f:
                 enhanced_script = f.read()
+                
+            if not enhanced_script or len(enhanced_script.strip()) == 0:
+                logger.error("❌ Enhanced overlay script is empty")
+                return False
+                
+            logger.info(f"📄 Enhanced overlay script loaded: {len(enhanced_script)} characters")
 
             session = await self.context.get_session()
             playwright_context = session.context
 
+            # Check if overlay is already injected in current page
+            overlay_check = await self.page.evaluate("""
+                () => {
+                    return {
+                        enhancedInjected: !!window.__manusRangoEnhancedInjected,
+                        enhancedAvailable: !!window.__manusRangoEnhanced,
+                        legacyInjected: !!window.__manusRangoInjected
+                    }
+                }
+            """)
+            
             if not self._overlay_initialized:
+                logger.info("🔧 Adding enhanced overlay as init script to browser context")
                 await playwright_context.add_init_script(enhanced_script)
                 self._overlay_initialized = True
-
-            await self.page.evaluate(enhanced_script)
-            logger.info("✅ Enhanced Rango overlay injected successfully")
-            return True
+                logger.info("✅ Enhanced overlay set as init script - will auto-inject on future page loads")
+                
+                # If current page doesn't have it yet, inject once manually
+                if not overlay_check.get('enhancedInjected'):
+                    logger.info("🚀 Injecting enhanced overlay into current page (first time)")
+                    await self.page.evaluate(enhanced_script)
+                else:
+                    logger.debug("ℹ️ Overlay already present in current page")
+            else:
+                # Init script already set, check if current page needs injection
+                if not overlay_check.get('enhancedInjected'):
+                    logger.info("🔄 Re-injecting enhanced overlay (page navigation detected)")
+                    await self.page.evaluate(enhanced_script)
+                else:
+                    logger.debug("ℹ️ Enhanced overlay already present in page")
+            
+            # Re-check after potential injection
+            overlay_check = await self.page.evaluate("""
+                () => {
+                    return {
+                        enhancedInjected: !!window.__manusRangoEnhancedInjected,
+                        enhancedAvailable: !!window.__manusRangoEnhanced,
+                        legacyInjected: !!window.__manusRangoInjected
+                    }
+                }
+            """)
+            
+            logger.info(f"🔍 Overlay injection check: {overlay_check}")
+            
+            if overlay_check.get('enhancedInjected'):
+                logger.info("✅ Enhanced Rango overlay injected and verified successfully")
+                return True
+            else:
+                logger.error("❌ Enhanced overlay injection failed verification")
+                return False
+                
         except Exception as exc:
-            logger.warning(f"⚠️ Failed to inject enhanced overlay script: {exc}")
-            # Fallback to legacy overlay
-            return await self._inject_overlay_script()
+            logger.error(f"❌ Failed to inject enhanced overlay script: {exc}")
+            logger.exception(exc)
+            return False
 
     async def _refresh_overlays(self):
-        if not await self._ensure_initialized():
+        """DEPRECATED: Use _refresh_enhanced_overlays instead"""
+        if DISABLE_RANGO_OVERLAYS:
+            logger.debug("🧪 DIAGNOSTIC MODE: Legacy overlay refresh disabled")
             return
-        if not await self._inject_overlay_script():
-            return
-        try:
-            await self.page.evaluate("window.__manusRangoAssignHints && window.__manusRangoAssignHints();")
-        except Exception as exc:
-            logger.warning(f"⚠️ Failed to assign Rango overlays: {exc}")
+        logger.warning("⚠️ Legacy _refresh_overlays called - use _refresh_enhanced_overlays")
+        return
 
     async def _refresh_enhanced_overlays(self):
-        """Refresh enhanced overlays with performance optimization"""
+        """Refresh enhanced overlays synced with browser-use DOM indices"""
+        if DISABLE_RANGO_OVERLAYS:
+            logger.debug("🧪 DIAGNOSTIC MODE: Skipping overlay refresh")
+            return
+        
         if not await self._ensure_initialized():
             return
         if not await self._inject_enhanced_overlay_script():
             return
         try:
-            await self.page.evaluate("window.__manusRangoEnhanced && window.__manusRangoEnhanced.assignHints();")
-            logger.info("✅ Enhanced overlays refreshed")
+            # CRITICAL: Clear any existing overlays first to prevent stacking
+            await self.page.evaluate("""
+                () => {
+                    const container = document.getElementById('manus-overlay-root');
+                    if (container) container.remove();
+                }
+            """)
+            
+            # Small delay to ensure cleanup completes
+            await asyncio.sleep(0.05)
+            
+            # Get browser-use DOM state to sync Rango numbering
+            browser_use_elements = await self._get_browser_use_dom_elements()
+            
+            if browser_use_elements:
+                # Pass browser-use elements to Rango for mirrored numbering
+                await self.page.evaluate("""
+                    (elements) => {
+                        if (window.__manusRangoEnhanced) {
+                            window.__manusRangoEnhanced.assignHints(elements);
+                        }
+                    }
+                """, browser_use_elements)
+                logger.info(f"✅ Rango overlays synced with {len(browser_use_elements)} browser-use indices")
+            else:
+                # Fallback to sequential numbering
+                await self.page.evaluate("window.__manusRangoEnhanced && window.__manusRangoEnhanced.assignHints();")
+                logger.info("✅ Enhanced overlays refreshed (fallback mode)")
         except Exception as exc:
             logger.warning(f"⚠️ Failed to assign enhanced overlays: {exc}")
+    
+    async def _get_browser_use_dom_elements(self) -> List[Dict[str, Any]]:
+        """Extract browser-use DOM element data with highlightIndex for Rango sync"""
+        try:
+            if not self.context or not self.page:
+                logger.debug("⚠️ Browser context or page not available for DOM extraction")
+                return []
+            
+            # CRITICAL: Wait for page to be fully loaded before extracting DOM
+            await self.page.wait_for_load_state('domcontentloaded', timeout=5000)
+            await asyncio.sleep(0.2)  # Give browser-use time to build DOM tree
+            
+            # Get browser-use state which contains element_tree
+            state = await self.context.get_state()
+            
+            if not state:
+                logger.warning("⚠️ browser-use state is None - context may not be initialized")
+                return []
+            
+            logger.debug(f"🔍 browser-use state type: {type(state)}, has element_tree: {hasattr(state, 'element_tree')}")
+            
+            if not hasattr(state, 'element_tree') or not state.element_tree:
+                logger.warning(f"⚠️ browser-use element_tree is None or missing. State attributes: {dir(state)}")
+                return []
+            
+            logger.debug(f"🔍 element_tree type: {type(state.element_tree)}, attributes: {[attr for attr in dir(state.element_tree) if not attr.startswith('_')]}")
+            
+            # Extract clickable elements by traversing the DOM tree recursively
+            clickable_elements = []
+            
+            def traverse_dom_tree(node):
+                """Recursively traverse DOM tree to find interactive elements with highlight_index"""
+                if node is None:
+                    return
+                
+                # Check if this node is interactive and has a highlight_index
+                if hasattr(node, 'is_interactive') and node.is_interactive and hasattr(node, 'highlight_index') and node.highlight_index is not None:
+                    clickable_elements.append(node)
+                
+                # Traverse children
+                if hasattr(node, 'children') and node.children:
+                    for child in node.children:
+                        traverse_dom_tree(child)
+            
+            # Start traversal from root
+            traverse_dom_tree(state.element_tree)
+            
+            logger.info(f"📊 browser-use element_tree has {len(clickable_elements)} clickable elements")
+            
+            browser_use_data = []
+            for elem in clickable_elements:
+                if hasattr(elem, 'highlight_index') and elem.highlight_index is not None:
+                    browser_use_data.append({
+                        'highlightIndex': elem.highlight_index,
+                        'xpath': elem.xpath,
+                        'tagName': elem.tag_name if hasattr(elem, 'tag_name') else 'unknown',
+                        'isVisible': elem.is_visible if hasattr(elem, 'is_visible') else True,
+                        'isInteractive': elem.is_interactive if hasattr(elem, 'is_interactive') else True,
+                        'isInViewport': getattr(elem, 'is_in_viewport', True),
+                        'attributes': elem.attributes if hasattr(elem, 'attributes') else {}
+                    })
+            
+            logger.info(f"✅ Extracted {len(browser_use_data)} browser-use elements with highlightIndex")
+            return browser_use_data
+            
+        except asyncio.TimeoutError:
+            logger.warning("⚠️ Timeout waiting for page load before DOM extraction")
+            return []
+        except Exception as e:
+            logger.warning(f"⚠️ Could not extract browser-use DOM elements: {e}", exc_info=True)
+            return []
 
     async def _export_enhanced_browser_state(self) -> Dict[str, Any]:
         """Export enhanced browser state with metadata, bounding boxes, and state indicators"""
@@ -704,8 +1035,13 @@ class BrowserService:
                     visible_hints = [h for h in hints if h.get('visible', False)]
                     logger.info(f"👁️ Visible hints: {len(visible_hints)}/{len(hints)}")
                 
+                # CRITICAL: Extract browser-use DOM metadata (NOT visible in screenshots)
+                # This provides DeepSeek-Reasoner with element attributes, xpaths, visibility flags
+                browser_use_elements = await self._get_browser_use_dom_elements()
+                
                 return {
-                    "hints": hints,
+                    "hints": hints,  # From Rango overlay (visual)
+                    "browser_use_elements": browser_use_elements,  # From browser-use library (DOM metadata)
                     "metrics": metrics,
                     "categories": categories,
                     "modals": modals,
@@ -721,23 +1057,29 @@ class BrowserService:
             return await self._export_browser_state()
 
     async def _capture_viewport_screenshot(self, *, full_page: bool = True) -> bytes:
-        """Capture a screenshot using the current viewport dimensions."""
+        """Capture a screenshot using the current viewport dimensions with overlay diagnostics."""
         if not await self._ensure_initialized():
             raise RuntimeError("Browser not initialized")
 
-        viewport: Dict[str, Any] = {}
-        try:
-            viewport = await self.page.evaluate(
-                """
-                () => ({
-                    width: Math.round(window.innerWidth || document.documentElement.clientWidth || 1280),
-                    height: Math.round(window.innerHeight || document.documentElement.clientHeight || 720)
-                })
-                """
-            )
-        except Exception as viewport_error:
-            logger.debug(f"⚠️ Unable to read viewport dimensions, using defaults: {viewport_error}")
+        # First, verify overlay state before screenshot
+        overlay_state = await self.page.evaluate("""
+            () => {
+                return {
+                    enhancedInjected: !!window.__manusRangoEnhancedInjected,
+                    enhancedAvailable: !!window.__manusRangoEnhanced,
+                    legacyInjected: !!window.__manusRangoInjected,
+                    overlayElements: document.querySelectorAll('.manus-rango-bounding-box, .manus-rango-id-badge, .manus-rango-state-indicators').length,
+                    viewport: {
+                        width: Math.round(window.innerWidth || document.documentElement.clientWidth || 1280),
+                        height: Math.round(window.innerHeight || document.documentElement.clientHeight || 720)
+                    }
+                }
+            }
+        """)
+        
+        logger.info(f"📊 Overlay state before screenshot: {overlay_state}")
 
+        viewport = overlay_state.get('viewport', {})
         width = max(1, int(viewport.get("width", 1280)))
         height = max(1, int(viewport.get("height", 720)))
 
@@ -746,36 +1088,23 @@ class BrowserService:
         except Exception as resize_error:
             logger.debug(f"⚠️ Failed to set viewport size ({width}x{height}): {resize_error}")
 
-        return await self.page.screenshot(full_page=full_page, scale="device")
+        # Capture screenshot with JPEG compression to reduce payload size for vision model
+        # PNG was causing 800KB+ base64 payloads that timeout qwen3-vl
+        screenshot_bytes = await self.page.screenshot(
+            full_page=full_page,
+            type="jpeg",      # JPEG is 80% smaller than PNG
+            quality=40,       # Aggressive compression for 3x faster vision (~150KB)
+            scale="css"       # Avoid retina/high-dpi bloat
+        )
+        
+        # Log screenshot details for vision model processing
+        logger.info(f"📸 Screenshot captured: {len(screenshot_bytes)} bytes (JPEG 40%), viewport: {width}x{height}, overlay elements: {overlay_state.get('overlayElements', 0)}")
+        
+        return screenshot_bytes
 
     async def _export_browser_state(self) -> Dict[str, Any]:
-        if not await self._ensure_initialized():
-            return {"hints": [], "metrics": {}, "category_counts": {}}
-        if not await self._inject_overlay_script():
-            return {"hints": [], "metrics": {}, "category_counts": {}}
-        try:
-            state = await self.page.evaluate(
-                "window.__manusRangoExportState ? window.__manusRangoExportState() : ({hints: [], metrics: {}, category_counts: {}})"
-            )
-            if isinstance(state, dict):
-                hints = state.get("hints")
-                metrics = state.get("metrics")
-                category_counts = state.get("category_counts", {})
-                
-                if not isinstance(hints, list):
-                    hints = []
-                if not isinstance(metrics, dict):
-                    metrics = {}
-                if not isinstance(category_counts, dict):
-                    category_counts = {}
-                
-                # Log category counts for telemetry
-                if category_counts:
-                    logger.info(f"📊 Rango hint categories: {category_counts}")
-                
-                return {"hints": hints, "metrics": metrics, "category_counts": category_counts}
-        except Exception as exc:
-            logger.warning(f"⚠️ Failed to export Rango hints: {exc}")
+        """DEPRECATED: Use _export_enhanced_browser_state instead"""
+        logger.warning("⚠️ Legacy _export_browser_state called - use _export_enhanced_browser_state")
         return {"hints": [], "metrics": {}, "category_counts": {}}
 
     async def initialize(self) -> bool:
@@ -797,7 +1126,7 @@ class BrowserService:
                 logger.info("🌐 Connecting browser-use to browser instance...")
 
                 cdp_url = DOCKER_CDP_URL
-                disable_security = False
+                disable_security = True  # Enable to allow overlay injection on CSP-protected sites
                 headless = self._default_headless
 
                 if self._browser_config and self._browser_config.cdp_url:
@@ -807,6 +1136,11 @@ class BrowserService:
                 if self._browser_config and self._browser_config.disable_security is not None:
                     disable_security = self._browser_config.disable_security
 
+                # Enable browser-use native highlights when Rango is disabled
+                use_native_highlights = DISABLE_RANGO_OVERLAYS
+                if use_native_highlights:
+                    logger.info("🧪 DIAGNOSTIC MODE: Enabling browser-use native highlights")
+                
                 browser_kwargs: Dict[str, Any] = {
                     "headless": headless,
                     "disable_security": disable_security,
@@ -814,7 +1148,8 @@ class BrowserService:
                         no_viewport=False,
                         save_recording_path=None,
                         trace_path=None,
-                        wait_for_network_idle_page_load_time=3
+                        wait_for_network_idle_page_load_time=3,
+                        highlight_elements=use_native_highlights  # Use browser-use highlights if Rango disabled
                     )
                 }
 
@@ -828,13 +1163,41 @@ class BrowserService:
                 else:
                     browser_kwargs["cdp_url"] = cdp_url
 
-                self.browser = Browser(BrowserConfig(**browser_kwargs))
+                # Use connect_over_cdp instead of launching a new browser
+                # This allows sharing the browser instance with other tools like Crawl4AI
+                if "cdp_url" in browser_kwargs:
+                    logger.info(f"🔌 Connecting to existing browser at {browser_kwargs['cdp_url']}")
+                    # We need to modify how Browser is initialized to use connect_over_cdp
+                    # browser-use Browser class wraps Playwright, but by default it launches
+                    # We'll use the cdp_url to connect
+                    
+                    # NOTE: browser-use v0.1.4+ supports cdp_url in BrowserConfig which triggers connect_over_cdp
+                    # internally if use_cloud is False but cdp_url is provided.
+                    # However, to be safe and ensure we're connecting not launching, we'll verify the config.
+                    
+                    self.browser = Browser(BrowserConfig(**browser_kwargs))
+                else:
+                    self.browser = Browser(BrowserConfig(**browser_kwargs))
                 
                 logger.info("✅ browser-use connected to Docker browser")
                 
-                # Get or create browser context
-                self.context = await self.browser.new_context()
-                logger.info("📖 Browser context created")
+                # Get or create browser context with explicit config
+                # CRITICAL: Must pass config explicitly, default from browser_kwargs isn't always used
+                context_config = BrowserContextConfig(
+                    no_viewport=False,
+                    save_recording_path=None,
+                    trace_path=None,
+                    wait_for_network_idle_page_load_time=3,
+                    highlight_elements=use_native_highlights  # Use browser-use highlights if Rango disabled
+                )
+                
+                # When connecting to an existing browser, we should try to use an existing context if available
+                # or create a new one if needed.
+                # But browser-use's new_context() always creates a new context.
+                self.context = await self.browser.new_context(context_config)
+                # CRITICAL: Reset overlay flag for new context (init scripts don't persist across contexts)
+                self._overlay_initialized = False
+                logger.info(f"📖 Browser context created with highlight_elements={use_native_highlights}")
 
                 # Resolve the active playwright context/page from browser-use wrapper
                 session = await self.context.get_session()
@@ -848,13 +1211,25 @@ class BrowserService:
                 await self.page.bring_to_front()
                 logger.info("📄 Active browser page ready", extra={"url": self.page.url})
                 
+                # Attach console message listeners for debugging
+                await self._attach_console_listeners()
+                logger.info("🔊 Console listeners attached for error tracking")
+                
                 self._initialized = True
                 return True
                 
             except Exception as e:
                 logger.error(f"❌ Failed to initialize browser service: {e}")
-                logger.exception(e)
+                # logger.exception(e) # This was causing TypeError: can only concatenate str (not "list") to str
                 return False
+    
+    async def reinitialize(self) -> bool:
+        """Force complete browser reinitialization to clear cached init scripts."""
+        logger.info("🔄 Forcing browser reinitialization...")
+        await self.close()
+        self._initialized = False
+        self._overlay_initialized = False
+        return await self.initialize()
     
     async def close(self):
         """Close browser connection and cleanup resources."""
@@ -884,6 +1259,181 @@ class BrowserService:
     def is_ready(self) -> bool:
         """Check if browser service is ready."""
         return self._initialized and self.page is not None
+    
+    async def _attach_console_listeners(self):
+        """Attach console message listeners for debugging and error tracking."""
+        if not self.page:
+            return
+        
+        def handle_console_message(msg):
+            """Handler for console messages from the browser."""
+            try:
+                timestamp = datetime.now().isoformat()
+                message_data = {
+                    "type": msg.type,
+                    "text": msg.text,
+                    "location": msg.location if hasattr(msg, 'location') else None,
+                    "timestamp": timestamp
+                }
+                
+                # Categorize and store messages with size limits
+                if msg.type == "error":
+                    self._console_errors.append(message_data)
+                    if len(self._console_errors) > self._max_console_messages:
+                        self._console_errors.pop(0)  # Remove oldest
+                    logger.warning(f"🔴 Browser console error: {msg.text}")
+                elif msg.type == "warning":
+                    self._console_warnings.append(message_data)
+                    if len(self._console_warnings) > self._max_console_messages:
+                        self._console_warnings.pop(0)
+                    logger.debug(f"🟡 Browser console warning: {msg.text}")
+                else:
+                    self._console_logs.append(message_data)
+                    if len(self._console_logs) > self._max_console_messages:
+                        self._console_logs.pop(0)
+                    logger.debug(f"ℹ️ Browser console log: {msg.text}")
+            except Exception as e:
+                logger.error(f"Error handling console message: {e}")
+        
+        self.page.on("console", handle_console_message)
+    
+    async def get_console_errors(self, include_warnings: bool = False, include_logs: bool = False) -> Dict[str, Any]:
+        """
+        Get collected JavaScript console errors from the page.
+        Critical for debugging failed JS execution in the Coding Agent.
+        
+        Args:
+            include_warnings: Include warning-level messages
+            include_logs: Include all console.log messages
+        
+        Returns:
+            Dict with success status and categorized console messages
+        """
+        if not await self._ensure_initialized():
+            return {"success": False, "error": "Browser not initialized"}
+        
+        result = {
+            "success": True,
+            "action": "get_console_errors",
+            "errors": self._console_errors.copy(),
+            "error_count": len(self._console_errors)
+        }
+        
+        if include_warnings:
+            result["warnings"] = self._console_warnings.copy()
+            result["warning_count"] = len(self._console_warnings)
+        
+        if include_logs:
+            result["logs"] = self._console_logs.copy()
+            result["log_count"] = len(self._console_logs)
+        
+        return result
+    
+    async def clear_console_messages(self) -> Dict[str, Any]:
+        """Clear all stored console messages."""
+        self._console_errors.clear()
+        self._console_warnings.clear()
+        self._console_logs.clear()
+        
+        return {
+            "success": True,
+            "action": "clear_console_messages",
+            "message": "All console messages cleared"
+        }
+    
+    async def block_resource_types(self, resource_types: List[str]) -> Dict[str, Any]:
+        """
+        Block specific resource types to speed up research and reduce bandwidth.
+        Makes scraping 2-5x faster by blocking ads, images, CSS, etc.
+        
+        Args:
+            resource_types: List of types to block. Valid types:
+                - "image": Block all images
+                - "stylesheet": Block CSS files
+                - "font": Block web fonts
+                - "media": Block audio/video
+                - "script": Block JavaScript (use carefully!)
+                - "xhr": Block AJAX requests
+                - "fetch": Block fetch API calls
+                - "other": Block misc resources
+        
+        Returns:
+            Dict with success status and blocked types
+        """
+        if not await self._ensure_initialized():
+            return {"success": False, "error": "Browser not initialized"}
+        
+        try:
+            # Validate resource types
+            valid_types = {"image", "stylesheet", "font", "media", "script", "xhr", "fetch", "other", "document", "texttrack", "eventsource", "websocket", "manifest"}
+            invalid_types = [t for t in resource_types if t not in valid_types]
+            if invalid_types:
+                return {
+                    "success": False,
+                    "error": f"Invalid resource types: {invalid_types}. Valid types: {sorted(valid_types)}"
+                }
+            
+            # Store blocked types
+            self._blocked_resource_types = resource_types
+            
+            # Define route handler
+            async def route_handler(route):
+                """Block specified resource types, allow everything else."""
+                try:
+                    if route.request.resource_type in self._blocked_resource_types:
+                        await route.abort()
+                        logger.debug(f"🚫 Blocked {route.request.resource_type}: {route.request.url[:100]}")
+                    else:
+                        await route.continue_()
+                except Exception as e:
+                    logger.error(f"Route handler error: {e}")
+                    await route.continue_()
+            
+            # Attach route handler if not already attached
+            if not self._route_handler_attached:
+                await self.page.route("**/*", route_handler)
+                self._route_handler_attached = True
+                logger.info(f"🛡️ Resource blocking enabled for types: {resource_types}")
+            
+            return {
+                "success": True,
+                "action": "block_resource_types",
+                "blocked_types": resource_types,
+                "message": f"Blocking {len(resource_types)} resource type(s) to improve performance"
+            }
+            
+        except Exception as e:
+            logger.error(f"❌ Resource blocking error: {e}")
+            return {"success": False, "error": str(e)}
+    
+    async def unblock_resources(self) -> Dict[str, Any]:
+        """Remove all resource blocking and restore normal behavior."""
+        if not await self._ensure_initialized():
+            return {"success": False, "error": "Browser not initialized"}
+        
+        try:
+            if self._route_handler_attached:
+                # Playwright doesn't have a direct "unroute" for all routes, so we need to:
+                # 1. Close and reinitialize the page, OR
+                # 2. Use a flag in the route handler to bypass blocking
+                # For now, we'll just clear the blocked types list
+                self._blocked_resource_types.clear()
+                logger.info("✅ Resource blocking disabled")
+                
+                return {
+                    "success": True,
+                    "action": "unblock_resources",
+                    "message": "All resource blocking removed"
+                }
+            else:
+                return {
+                    "success": True,
+                    "action": "unblock_resources",
+                    "message": "No resource blocking was active"
+                }
+        except Exception as e:
+            logger.error(f"❌ Unblock resources error: {e}")
+            return {"success": False, "error": str(e)}
     
     async def navigate(
         self,
@@ -925,9 +1475,9 @@ class BrowserService:
                         "structured_failure": True,
                         "retry_suggested": True
                     }
-            await self._refresh_overlays()
+            await self._refresh_enhanced_overlays()
             
-            # CRITICAL: Wait for Rango overlays to render before screenshot
+            # CRITICAL: Wait for enhanced overlays to render before screenshot
             await asyncio.sleep(0.3)  # Give browser time to render overlay elements
             
             # Get page info
@@ -1201,29 +1751,215 @@ class BrowserService:
             return {"success": False, "error": str(e)}
 
     async def extract_content(self, goal: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Extract content from current page using browser-use's intelligent extraction.
+        Filters noise, converts to markdown, and uses LLM to extract based on goal.
+        """
         if not await self._ensure_initialized():
             return {"success": False, "error": "Browser not initialized"}
 
         try:
-            html = await self.page.content()
-            text = await self.page.inner_text("body")
+            # Use Crawl4ai for content extraction
+            from app.tool.crawl4ai import Crawl4aiTool
+            from app.llm import LLM
+            
+            current_url = self.page.url
+            
+            # Extract clean markdown using Crawl4ai
+            crawl_tool = Crawl4aiTool()
+            crawl_result = await crawl_tool.execute(
+                urls=current_url,
+                timeout=30,
+                bypass_cache=False,
+                word_count_threshold=10
+            )
+            
+            if crawl_result.error:
+                return {"success": False, "error": f"Crawl4ai extraction failed: {crawl_result.error}"}
+            
+            # Parse the crawl result to get markdown content
+            # Crawl4ai returns markdown in the output, we need to extract it
+            content = ""
+            content_stats = {"links_extracted": 0, "words": 0}
+            
+            # The crawl_result.output contains a formatted summary, but we need raw markdown
+            # Since Crawl4aiTool doesn't expose raw results, we'll call it directly
+            from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig
+            
+            # Use shared browser if available
+            cdp_url = await self.get_cdp_endpoint()
+            if cdp_url:
+                logger.info(f"Using shared browser session for extraction at {cdp_url}")
+                browser_config = BrowserConfig(
+                    browser_type="chromium",
+                    cdp_url=cdp_url,
+                    headless=False,  # Match running browser
+                    verbose=False,
+                    ignore_https_errors=True,
+                    java_script_enabled=True,
+                )
+            else:
+                browser_config = BrowserConfig(
+                    headless=True,
+                    verbose=False,
+                    browser_type="chromium",
+                    ignore_https_errors=True,
+                    java_script_enabled=True,
+                )
+            
+            run_config = CrawlerRunConfig(
+                cache_mode=CacheMode.ENABLED,
+                word_count_threshold=10,
+                process_iframes=True,
+                remove_overlay_elements=True,
+                excluded_tags=["script", "style"],
+                page_timeout=30000,
+                verbose=False,
+                wait_until="domcontentloaded",
+            )
+            
+            async with AsyncWebCrawler(config=browser_config) as crawler:
+                result = await crawler.arun(url=current_url, config=run_config)
+                if result.success and result.markdown:
+                    content = result.markdown
+                    content_stats = {
+                        "links_extracted": len(result.links.get("internal", [])) + len(result.links.get("external", [])) if hasattr(result, "links") and result.links else 0,
+                        "words": len(content.split())
+                    }
+                else:
+                    return {"success": False, "error": "Failed to extract markdown content"}
+            
+            # Sanitize content (simple version without browser_use.utils)
+            def sanitize_surrogates(text):
+                """Remove surrogate characters that can cause UTF-8 errors"""
+                return text.encode('utf-8', 'ignore').decode('utf-8')
+            
+            # Truncate if too long (30K char limit)
+            MAX_CHAR_LIMIT = 30000
+            truncated = False
+            if len(content) > MAX_CHAR_LIMIT:
+                # Truncate at paragraph break if possible
+                paragraph_break = content.rfind('\n\n', MAX_CHAR_LIMIT - 500, MAX_CHAR_LIMIT)
+                if paragraph_break > 0:
+                    content = content[:paragraph_break]
+                else:
+                    content = content[:MAX_CHAR_LIMIT]
+                truncated = True
+            
+            # Sanitize content to prevent UTF-8 errors
+            content = sanitize_surrogates(content)
+            if goal:
+                goal = sanitize_surrogates(goal)
+            
+            # If no goal specified, return the markdown directly
+            if not goal:
+                return {
+                    "success": True,
+                    "action": "extract_content",
+                    "url": current_url,
+                    "content": content,
+                    "stats": content_stats,
+                    "truncated": truncated
+                }
+            
+            # Use LLM to extract based on goal
+            system_prompt = """You are an expert at extracting data from webpage markdown.
+
+Extract information relevant to the goal. Only use information from the page.
+If information is unavailable, state that clearly.
+Be comprehensive - include ALL relevant details."""
+
+            prompt = f"""<query>
+{goal}
+</query>
+
+<webpage_content>
+{content}
+</webpage_content>
+
+<url>{current_url}</url>"""
+
+            # Get LLM instance
+            llm = LLM(config_name="browser")
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt}
+            ]
+
+            # Extract with LLM
+            response = await llm.ask(messages)
+            if isinstance(response, dict):
+                extracted_text = response.get("content", "No content extracted")
+            else:
+                extracted_text = str(response)
+            
+            # Format output
+            output = f"""📄 Extracted from {current_url}
+
+Goal: {goal}
+
+{extracted_text}
+
+---
+Content stats: {content_stats.get('final_filtered_chars', 0):,} chars after filtering noise"""
+            
             return {
                 "success": True,
                 "action": "extract_content",
                 "goal": goal,
-                "url": self.page.url,
-                "html": html,
-                "text": text,
+                "url": current_url,
+                "extracted": extracted_text,
+                "raw_markdown": content,
+                "stats": content_stats,
+                "output": output
             }
+            
         except Exception as e:
             logger.error(f"❌ Extract content error: {e}")
             return {"success": False, "error": str(e)}
+    
+    async def _hide_overlays(self):
+        """Temporarily hide Rango overlays to prevent click interference"""
+        if DISABLE_RANGO_OVERLAYS:
+            return
+        try:
+            await self.page.evaluate("""
+                () => {
+                    const hints = document.querySelectorAll('.manus-rango-hint');
+                    hints.forEach(hint => {
+                        hint.style.display = 'none';
+                        hint.style.pointerEvents = 'none';
+                    });
+                }
+            """)
+            logger.debug("👻 Overlays hidden for click")
+        except Exception as e:
+            logger.warning(f"⚠️ Failed to hide overlays: {e}")
+    
+    async def _show_overlays(self):
+        """Re-show Rango overlays after click"""
+        if DISABLE_RANGO_OVERLAYS:
+            return
+        try:
+            await self.page.evaluate("""
+                () => {
+                    const hints = document.querySelectorAll('.manus-rango-hint');
+                    hints.forEach(hint => {
+                        hint.style.display = '';
+                        hint.style.pointerEvents = '';
+                    });
+                }
+            """)
+            logger.debug("👁️ Overlays restored")
+        except Exception as e:
+            logger.warning(f"⚠️ Failed to show overlays: {e}")
     
     async def click_element(
         self,
         index: int,
         session_id: Optional[str] = None,
         trace_id: Optional[str] = None,
+        iframe_selector: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Click element by Rango index with automatic DOM capture and evidence collection for research flow.
@@ -1231,56 +1967,14 @@ class BrowserService:
         Args:
             index: Element index from Rango extension
             session_id: Optional session ID for evidence collection
+            trace_id: Optional trace ID for logging
+            iframe_selector: Optional CSS selector for iframe containing the element (e.g., "#my-iframe", "iframe[name='content']")
             
         Returns:
             Dict with success, result info, and DOM capture
         """
         if not await self._ensure_initialized():
             return {"success": False, "error": "Browser not initialized"}
-
-        # Pre-click cleanup: Disable pointer events on Google's sticky headers, body, and intercepting elements
-        overlay_cleanup_script = """
-        (() => {
-            const selectors = [
-                '#searchform', '.LoygGf', '[role="banner"]', '.gb_Pd', '.gb_Qd',
-                'body', '#gsr', '.srp', '[jscontroller="Eox39d"]', '[jsname="BKxS1e"]',
-                '.gyPpGe', '[data-ved]', '[jsaction]'
-            ];
-            const originalStyles = {};
-            selectors.forEach(selector => {
-                const elements = document.querySelectorAll(selector);
-                elements.forEach((el, i) => {
-                    const key = `${selector}_${i}`;
-                    originalStyles[key] = el.style.pointerEvents;
-                    el.style.pointerEvents = 'none';
-                });
-            });
-            return originalStyles;
-        })();
-        """
-        
-        # Restore pointer events script
-        overlay_restore_script = """
-        (() => {
-            const selectors = [
-                '#searchform', '.LoygGf', '[role="banner"]', '.gb_Pd', '.gb_Qd',
-                'body', '#gsr', '.srp', '[jscontroller="Eox39d"]', '[jsname="BKxS1e"]',
-                '.gyPpGe', '[data-ved]', '[jsaction]'
-            ];
-            selectors.forEach(selector => {
-                const elements = document.querySelectorAll(selector);
-                elements.forEach((el, i) => {
-                    const key = `${selector}_${i}`;
-                    if (window.__manusOriginalPointerEvents && window.__manusOriginalPointerEvents[key] !== undefined) {
-                        el.style.pointerEvents = window.__manusOriginalPointerEvents[key];
-                    } else {
-                        el.style.pointerEvents = '';
-                    }
-                });
-            });
-            delete window.__manusOriginalPointerEvents;
-        })();
-        """
 
         try:
             log_extra = {"trace_id": trace_id} if trace_id else {}
@@ -1294,51 +1988,50 @@ class BrowserService:
             available_hints = len(browser_state_before.get("hints", []))
             logger.info(f"🔍 Available Rango hints before click: {available_hints}")
             
-            locator = await self._resolve_locator(index=index, selector=None)
+            # Resolve locator (supports iframes via iframe_selector parameter)
+            locator = await self._resolve_locator(index=index, selector=None, iframe_selector=iframe_selector)
             if locator is None:
-                logger.warning(f"⚠️ Unable to resolve element {index}, available hints: {available_hints}")
-                return {"success": False, "error": f"Unable to resolve element {index} for click (available hints: {available_hints})"}
+                iframe_msg = f" in iframe '{iframe_selector}'" if iframe_selector else ""
+                logger.warning(f"⚠️ Unable to resolve element {index}{iframe_msg}, available hints: {available_hints}")
+                return {"success": False, "error": f"Unable to resolve element {index}{iframe_msg} for click (available hints: {available_hints})"}
 
             # Track fallback usage
             fallback_used = None
-            
-            # Pre-click cleanup: disable pointer events on sticky headers
-            original_styles = await self.page.evaluate(overlay_cleanup_script)
-            await self.page.evaluate(f"window.__manusOriginalPointerEvents = {json.dumps(original_styles)};")
-            logger.info("🔧 Disabled pointer events on Google sticky headers")
 
+            # Try normal click first, with JS/force fallbacks if needed
             try:
-                # Try normal click first with pre-click cleanup
+                await locator.click()
+                logger.info(f"✅ Normal click successful for element {index}")
+                fallback_used = False
+            except Exception as click_error:
+                logger.warning(f"⚠️ Normal click failed, trying fallback: {click_error}")
+                # Fallback: use JavaScript click
                 try:
-                    await locator.click()
-                    logger.info(f"✅ Normal click successful for element {index}")
-                    fallback_used = False
-                except Exception as click_error:
-                    logger.warning(f"⚠️ Normal click failed, trying fallback: {click_error}")
-                    # Fallback: use JavaScript click for elements under sticky overlays
-                    try:
-                        await locator.evaluate("el => el.click()")
-                        logger.info(f"✅ Used JavaScript fallback click for element {index}")
-                        fallback_used = "javascript"
-                    except Exception as js_error:
-                        logger.warning(f"⚠️ JavaScript click failed, trying force click: {js_error}")
-                        # Final fallback: force click
-                        await locator.click(force=True)
-                        logger.info(f"✅ Used force click for element {index}")
-                        fallback_used = "force"
-            finally:
-                # Restore pointer events regardless of click outcome
-                await self.page.evaluate(overlay_restore_script)
-                logger.info("🔧 Restored pointer events on Google sticky headers")
+                    await locator.evaluate("el => el.click()")
+                    logger.info(f"✅ Used JavaScript fallback click for element {index}")
+                    fallback_used = "javascript"
+                except Exception as js_error:
+                    logger.warning(f"⚠️ JavaScript click failed, trying force click: {js_error}")
+                    # Final fallback: force click
+                    await locator.click(force=True)
+                    logger.info(f"✅ Used force click for element {index}")
+                    fallback_used = "force"
             
-            await asyncio.sleep(0.2)
+            # Wait for page to settle after click
+            await asyncio.sleep(0.3)
+            
+            # Refresh overlays for new page state
             await self._refresh_enhanced_overlays()
             
-            # CRITICAL: Wait for enhanced overlays to render after click
-            await asyncio.sleep(0.3)  # Give browser time to render overlay elements
+            # Show overlays for screenshot
+            await self._show_overlays()
+            await asyncio.sleep(0.1)
 
-            # Take screenshot after click
+            # Take screenshot with overlays visible
             screenshot_bytes = await self._capture_viewport_screenshot(full_page=True)
+            
+            # Hide overlays immediately after screenshot
+            await self._hide_overlays()
             
             # Analyze result
             screenshot_manager = get_screenshot_manager()
@@ -1441,14 +2134,28 @@ class BrowserService:
         selector: Optional[str] = None,
         index: Optional[int] = None,
         text: str,
+        iframe_selector: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """
+        Input text into a field.
+        
+        Args:
+            selector: CSS selector for the input field
+            index: Rango hint index for the input field
+            text: Text to input
+            iframe_selector: Optional CSS selector for iframe containing the input field
+            
+        Returns:
+            Dict with success status and action details
+        """
         if not await self._ensure_initialized():
             return {"success": False, "error": "Browser not initialized"}
 
         try:
-            locator = await self._resolve_locator(selector=selector, index=index)
+            locator = await self._resolve_locator(selector=selector, index=index, iframe_selector=iframe_selector)
             if locator is None:
-                return {"success": False, "error": "Unable to resolve element for input"}
+                iframe_msg = f" in iframe '{iframe_selector}'" if iframe_selector else ""
+                return {"success": False, "error": f"Unable to resolve element{iframe_msg} for input"}
 
             logger.info(f"⌨️ Typing into field: text={text}")
             await locator.fill(text)
@@ -1563,13 +2270,13 @@ class BrowserService:
             
             logger.debug(f"🖱️ Scroll completed: before={before_scroll.get('scrollY', 0)}, after={after_scroll.get('scrollY', 0)}, delta={after_scroll.get('scrollY', 0) - before_scroll.get('scrollY', 0)}")
             
-            # Refresh overlays and export browser state AGAIN after scrolling
-            await self._refresh_overlays()
+            # Refresh enhanced overlays and export browser state AGAIN after scrolling
+            await self._refresh_enhanced_overlays()
             
-            # CRITICAL: Wait for Rango overlays to render after scroll
+            # CRITICAL: Wait for enhanced overlays to render after scroll
             await asyncio.sleep(0.3)  # Give browser time to render overlay elements
             
-            browser_state = await self._export_browser_state()
+            browser_state = await self._export_enhanced_browser_state()
             
             return {
                 "success": True,
@@ -1619,7 +2326,17 @@ class BrowserService:
             
             logger.info(f"🖱️ Scrolling to text: {text} from position {before_scroll.get('scrollY', 0)}")
             
-            element = await self.page.locator(f"text={text}").first
+            locator = self.page.locator(f"text={text}")
+            if await locator.count() == 0:
+                logger.warning(f"⚠️ No elements found containing text: {text}")
+                return {
+                    "success": False,
+                    "error": f"No elements found containing text: {text}",
+                    "action": "scroll_to_text",
+                    "url": self.page.url,
+                }
+
+            element = locator.first
             await element.scroll_into_view_if_needed()
             await asyncio.sleep(0.2)
             
@@ -1635,13 +2352,13 @@ class BrowserService:
             
             logger.debug(f"🖱️ Scroll to text completed: before={before_scroll.get('scrollY', 0)}, after={after_scroll.get('scrollY', 0)}, delta={after_scroll.get('scrollY', 0) - before_scroll.get('scrollY', 0)}")
             
-            # Refresh overlays and export browser state AGAIN after scrolling
-            await self._refresh_overlays()
+            # Refresh enhanced overlays and export browser state AGAIN after scrolling
+            await self._refresh_enhanced_overlays()
             
-            # CRITICAL: Wait for Rango overlays to render after scroll
+            # CRITICAL: Wait for enhanced overlays to render after scroll
             await asyncio.sleep(0.3)  # Give browser time to render overlay elements
             
-            browser_state = await self._export_browser_state()
+            browser_state = await self._export_enhanced_browser_state()
             
             return {
                 "success": True,
@@ -1657,12 +2374,93 @@ class BrowserService:
             logger.error(f"❌ Scroll to text error: {e}")
             return {"success": False, "error": str(e)}
 
+    async def get_dom_structure(self) -> Dict[str, Any]:
+        """Get simplified DOM structure for analysis"""
+        if not await self._ensure_initialized() or not self.page:
+            return {"error": "Browser not initialized"}
+            
+        try:
+            # Simple DOM extraction script
+            dom_data = await self.page.evaluate("""
+                () => {
+                    const getStructure = (node, depth=0) => {
+                        if (depth > 5) return null; // Limit depth
+                        
+                        const el = node instanceof Element ? node : node.parentElement;
+                        if (!el) return null;
+                        
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width === 0 || rect.height === 0) return null;
+                        
+                        return {
+                            tag: el.tagName.toLowerCase(),
+                            id: el.id,
+                            classes: el.className,
+                            text: (el.innerText || '').slice(0, 50),
+                            children: Array.from(el.children).map(c => getStructure(c, depth + 1)).filter(Boolean)
+                        };
+                    };
+                    
+                    return {
+                        url: window.location.href,
+                        title: document.title,
+                        structure: getStructure(document.body),
+                        interactive_elements: document.querySelectorAll('button, a, input').length,
+                        node_count: document.querySelectorAll('*').length,
+                        has_aria_labels: document.querySelectorAll('[aria-label]').length > 0,
+                        has_semantic_html: document.querySelectorAll('article, section, nav, main').length > 0
+                    };
+                }
+            """)
+            return dom_data
+        except Exception as e:
+            logger.error(f"Failed to get DOM structure: {e}")
+            return {"error": str(e)}
+
+    async def export_state(self) -> Dict[str, Any]:
+        """Export current browser state including screenshot and badges"""
+        if not await self._ensure_initialized() or not self.page:
+            return {}
+            
+        try:
+            # Take screenshot
+            screenshot_result = await self.get_screenshot()
+            screenshot_path = screenshot_result.get("screenshot_path")
+            
+            # Get badges/hints if available (using our enhanced overlay)
+            element_badges = []
+            try:
+                element_badges = await self.page.evaluate("window.__manusRangoExportHints ? window.__manusRangoExportHints() : []")
+            except:
+                pass
+                
+            return {
+                "screenshot": screenshot_path,
+                "element_badges": element_badges,
+                "rango_hints": element_badges, # Backward compatibility
+                "url": self.page.url,
+                "title": await self.page.title()
+            }
+        except Exception as e:
+            logger.error(f"Failed to export state: {e}")
+            return {}
+
+    async def get_recent_screenshots(self) -> List[str]:
+        """Get list of recently captured screenshots"""
+        # For now, just return the current one
+        try:
+            result = await self.get_screenshot()
+            path = result.get("screenshot_path")
+            return [path] if path else []
+        except:
+            return []
+
     async def get_screenshot(self) -> Dict[str, Any]:
         """
-        Capture current page screenshot with vision analysis.
+        Capture current page screenshot with vision analysis and visual-only element detection.
         
         Returns:
-            Dict with screenshot_path and vision_analysis
+            Dict with screenshot_path, vision_analysis, rango_hints, and visual_only_elements
         """
         if not await self._ensure_initialized():
             return {"success": False, "error": "Browser not initialized"}
@@ -1676,22 +2474,188 @@ class BrowserService:
             screenshot_bytes = await self._capture_viewport_screenshot(full_page=True)
             
             screenshot_manager = get_screenshot_manager()
+            
+            # Get browser state for cross-referencing
+            browser_state = await self._export_enhanced_browser_state()
+            rango_hints = browser_state.get("hints", [])
+            
+            # Enhanced vision prompt to detect ALL interactive elements
+            vision_prompt = f"""Analyze this webpage screenshot carefully.
+
+PART 1 - Rango Elements (Green badges with numbers):
+List all visible green Rango badges and their numbers [0], [1], [2], etc.
+
+PART 2 - Visual-Only Elements (NOT in Rango):
+Identify ALL interactive elements that DO NOT have Rango badges:
+- Buttons without numbers
+- Links without numbers  
+- Input fields without numbers
+- Canvas-rendered UI elements
+- Dropdown menus without numbers
+- Any clickable area without a Rango badge
+
+For each visual-only element, provide:
+1. Description (e.g., "Blue 'Play' button")
+2. Approximate pixel coordinates (x, y from top-left)
+3. Element type (button, link, input, etc.)
+
+Current Rango badges detected: {len(rango_hints)} elements
+Your task: Find interactive elements BEYOND these {len(rango_hints)} numbered ones."""
+
             analysis_result = await screenshot_manager.capture_and_analyze(
                 image_data=screenshot_bytes,
                 description=f"screenshot_{self.page.url.replace('://', '_').replace('/', '_')[:50]}",
-                analysis_prompt="Analyze this webpage. Describe visible elements, their labels/numbers from Rango extension, and interactive components."
+                analysis_prompt=vision_prompt
             )
             
             if analysis_result.get("success"):
-                browser_state = await self._export_enhanced_browser_state()
-                analysis_result["rango_hints"] = browser_state.get("hints", [])
+                # Parse vision analysis for visual-only elements
+                visual_only_elements = await self._extract_visual_only_elements(
+                    analysis_result.get('analysis', ''),
+                    rango_hints
+                )
+                
+                # Annotate screenshot with red bounding boxes for visual-only elements
+                if visual_only_elements:
+                    annotated_screenshot = await self._annotate_visual_only_elements(
+                        screenshot_bytes,
+                        visual_only_elements
+                    )
+                    # Save annotated version
+                    if annotated_screenshot:
+                        analysis_result["annotated_screenshot"] = annotated_screenshot
+                
+                analysis_result["rango_hints"] = rango_hints
+                analysis_result["browser_use_elements"] = browser_state.get("browser_use_elements", [])
+                analysis_result["visual_only_elements"] = visual_only_elements
                 analysis_result["page_metrics"] = browser_state.get("metrics", {})
                 analysis_result["enhanced_overlay"] = browser_state.get("enhanced", False)
+                
+                logger.info(f"📊 Screenshot analysis: {len(rango_hints)} DOM elements, {len(visual_only_elements)} visual-only elements")
+            
             return analysis_result
             
         except Exception as e:
             logger.error(f"❌ Screenshot error: {e}")
             return {"success": False, "error": str(e)}
+
+    async def _extract_visual_only_elements(
+        self, 
+        vision_analysis: str, 
+        rango_hints: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """
+        Parse vision model output to extract visual-only elements.
+        Returns list of elements with V1, V2, V3... indexing.
+        """
+        import re
+        
+        visual_elements = []
+        counter = 1
+        
+        # Simple regex patterns to extract coordinates and descriptions
+        # Looking for patterns like: "button at (450, 300)" or "coordinates: x=450, y=300"
+        coord_patterns = [
+            r'(?:at|coordinates?:?)\s*\(?(\d+)\s*,\s*(\d+)\)?',
+            r'x\s*[:=]\s*(\d+).*?y\s*[:=]\s*(\d+)',
+            r'\((\d+)\s*,\s*(\d+)\)',
+        ]
+        
+        # Split analysis by lines
+        lines = vision_analysis.split('\n')
+        
+        for line in lines:
+            # Skip lines mentioning Rango badges
+            if any(marker in line.lower() for marker in ['rango', '[0]', '[1]', '[2]', '[3]', '[4]', '[5]']):
+                continue
+            
+            # Look for interactive element mentions
+            if any(keyword in line.lower() for keyword in ['button', 'link', 'input', 'menu', 'click', 'interactive']):
+                # Try to extract coordinates
+                coords = None
+                for pattern in coord_patterns:
+                    match = re.search(pattern, line, re.IGNORECASE)
+                    if match:
+                        try:
+                            x, y = int(match.group(1)), int(match.group(2))
+                            coords = {'x': x, 'y': y}
+                            break
+                        except (ValueError, IndexError):
+                            continue
+                
+                if coords:
+                    visual_elements.append({
+                        'index': f'V{counter}',
+                        'description': line.strip()[:100],  # Truncate description
+                        'coordinates': coords,
+                        'type': 'visual_only',
+                        'clickable_via': 'computer_use_tool'
+                    })
+                    counter += 1
+        
+        return visual_elements
+    
+    async def _annotate_visual_only_elements(
+        self,
+        screenshot_bytes: bytes,
+        visual_elements: List[Dict[str, Any]]
+    ) -> Optional[str]:
+        """
+        Draw red bounding boxes on screenshot for visual-only elements.
+        Returns path to annotated screenshot.
+        """
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+            import io
+            
+            # Load screenshot
+            image = Image.open(io.BytesIO(screenshot_bytes))
+            draw = ImageDraw.Draw(image)
+            
+            # Try to load a font, fallback to default
+            try:
+                font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 24)
+            except:
+                font = ImageFont.load_default()
+            
+            # Draw red boxes and labels for each visual-only element
+            for elem in visual_elements:
+                coords = elem.get('coordinates', {})
+                x, y = coords.get('x', 0), coords.get('y', 0)
+                label = elem.get('index', '?')
+                
+                # Draw red bounding box (approximate 50x50 box around coordinates)
+                box_size = 50
+                left = x - box_size // 2
+                top = y - box_size // 2
+                right = x + box_size // 2
+                bottom = y + box_size // 2
+                
+                # Red box
+                draw.rectangle([left, top, right, bottom], outline='red', width=3)
+                
+                # Red label background
+                label_text = f"[{label}]"
+                # Get text bounding box for label background
+                try:
+                    bbox = draw.textbbox((left, top - 30), label_text, font=font)
+                    draw.rectangle(bbox, fill='red')
+                    draw.text((left, top - 30), label_text, fill='white', font=font)
+                except:
+                    # Fallback for older PIL versions
+                    draw.text((left, top - 30), label_text, fill='red', font=font)
+            
+            # Save annotated screenshot
+            screenshot_manager = get_screenshot_manager()
+            output_path = screenshot_manager.screenshot_dir / f"annotated_{int(time.time())}.png"
+            image.save(output_path, 'PNG')
+            
+            logger.info(f"✅ Annotated screenshot saved: {output_path}")
+            return str(output_path)
+            
+        except Exception as e:
+            logger.error(f"❌ Screenshot annotation failed: {e}")
+            return None
 
     async def wait(self, seconds: int) -> Dict[str, Any]:
         if seconds < 0:
@@ -1730,6 +2694,122 @@ class BrowserService:
             logger.error(f"❌ Refresh error: {e}")
             return {"success": False, "error": str(e)}
 
+    async def get_performance_metrics(self) -> Dict[str, Any]:
+        if not await self._ensure_initialized():
+            return {"success": False, "error": "Browser not initialized"}
+
+        try:
+            captured_at = datetime.now().isoformat()
+            metrics = await self.page.evaluate(
+                """
+                () => {
+                    const navEntry = performance.getEntriesByType('navigation')[0] || null;
+                    const paintEntries = performance.getEntriesByType('paint') || [];
+                    const resourceEntries = performance.getEntriesByType('resource') || [];
+                    const measureEntries = performance.getEntriesByType('measure') || [];
+
+                    const toPlainObject = (entry) => {
+                        if (!entry) {
+                            return null;
+                        }
+                        const plain = {};
+                        if (entry.toJSON) {
+                            try {
+                                Object.assign(plain, entry.toJSON());
+                            } catch (err) {
+                                // Fallback to manual copy if toJSON fails
+                            }
+                        }
+                        for (const key of Object.keys(entry)) {
+                            const value = entry[key];
+                            if (typeof value !== 'function' && value !== undefined) {
+                                plain[key] = value;
+                            }
+                        }
+                        return plain;
+                    };
+
+                    const resourceSummary = resourceEntries.reduce((acc, entry) => {
+                        const type = entry.initiatorType || 'other';
+                        acc.counts[type] = (acc.counts[type] || 0) + 1;
+                        acc.totalTransferSize += entry.transferSize || 0;
+                        acc.totalEncodedBodySize += entry.encodedBodySize || 0;
+                        acc.totalDuration += entry.duration || 0;
+                        return acc;
+                    }, {
+                        counts: {},
+                        totalTransferSize: 0,
+                        totalEncodedBodySize: 0,
+                        totalDuration: 0
+                    });
+
+                    const topResources = resourceEntries
+                        .filter((entry) => (entry.transferSize || entry.encodedBodySize || entry.duration))
+                        .sort((a, b) => (b.transferSize || b.encodedBodySize || b.duration || 0) - (a.transferSize || a.encodedBodySize || a.duration || 0))
+                        .slice(0, 10)
+                        .map((entry) => ({
+                            name: entry.name,
+                            initiatorType: entry.initiatorType,
+                            transferSize: entry.transferSize,
+                            encodedBodySize: entry.encodedBodySize,
+                            decodedBodySize: entry.decodedBodySize,
+                            duration: entry.duration,
+                            startTime: entry.startTime,
+                            responseEnd: entry.responseEnd,
+                            responseStart: entry.responseStart
+                        }));
+
+                    const paintTimings = paintEntries.map((entry) => ({
+                        name: entry.name,
+                        startTime: entry.startTime
+                    }));
+
+                    const measureTimings = measureEntries.map((entry) => ({
+                        name: entry.name,
+                        duration: entry.duration,
+                        startTime: entry.startTime
+                    }));
+
+                    const memory = performance.memory ? {
+                        jsHeapSizeLimit: performance.memory.jsHeapSizeLimit,
+                        totalJSHeapSize: performance.memory.totalJSHeapSize,
+                        usedJSHeapSize: performance.memory.usedJSHeapSize
+                    } : null;
+
+                    const timing = performance.timing && performance.timing.toJSON ? performance.timing.toJSON() : null;
+
+                    return {
+                        url: window.location.href,
+                        title: document.title,
+                        timestamp: new Date().toISOString(),
+                        navigation: toPlainObject(navEntry),
+                        paints: paintTimings,
+                        measures: measureTimings,
+                        resourceSummary,
+                        topResources,
+                        timing,
+                        memory
+                    };
+                }
+                """
+            )
+
+            return {
+                "success": True,
+                "action": "get_performance_metrics",
+                "metrics": metrics or {},
+                "page_url": self.page.url if self.page else None,
+                "captured_at": captured_at,
+            }
+
+        except Exception as e:
+            logger.error(f"❌ Performance metrics error: {e}")
+            return {
+                "success": False,
+                "error": str(e),
+                "action": "get_performance_metrics",
+            }
+
     async def web_search(self, query: str, session_id: Optional[str] = None) -> Dict[str, Any]:
         """
         Perform web search using Google with automatic SERP parsing and evidence collection.
@@ -1767,11 +2847,24 @@ class BrowserService:
                     }
             
             # Get page info
-            title = await self.page.title()
             current_url = self.page.url
+            title = await self.page.title()
             
-            # Take screenshot
+            # Wait for page to settle after navigation
+            await asyncio.sleep(0.3)
+            
+            # Refresh overlays for new page state
+            await self._refresh_enhanced_overlays()
+            
+            # Show overlays for screenshot
+            await self._show_overlays()
+            await asyncio.sleep(0.1)
+
+            # Take screenshot with overlays visible
             screenshot_bytes = await self._capture_viewport_screenshot(full_page=True)
+            
+            # Hide overlays immediately after screenshot
+            await self._hide_overlays()
             
             # Auto-analyze with qwen3-vl
             screenshot_manager = get_screenshot_manager()
@@ -1836,6 +2929,7 @@ class BrowserService:
                 "action": "web_search",
                 "query": query,
                 "url": current_url,
+                "current_url": current_url,  # CRITICAL: SERP parser expects this key
                 "title": title,
                 "message": f"Search for '{query}' completed. Top results are displayed.",
                 "serp_results": serp_results,

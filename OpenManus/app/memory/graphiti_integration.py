@@ -32,19 +32,18 @@ class GraphitiClient:
             Exception: If query execution fails (exception propagates to caller)
         """
         try:
-            # The Graphiti driver runs queries synchronously
-            # We need to run it in a thread pool to make it async
-            import asyncio
-            
-            def run_query():
-                with self._graphiti.driver.session() as session:
-                    result = session.run(query, params or {})
-                    return [dict(record) for record in result]
-            
-            # Use asyncio's default executor (reuses shared pool, no manual cleanup needed)
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, run_query)
-                
+            # Graphiti is configured with Neo4j's async driver (see graphiti_api.health_check),
+            # so we should use an async session instead of a sync context manager.
+            session = self._graphiti.driver.session()
+            try:
+                result = await session.run(query, params or {})
+                # Collect all records into a list of dicts
+                records = [dict(record) async for record in result]
+                return records
+            finally:
+                # Ensure the session is closed properly
+                await session.close()
+
         except Exception as e:
             logger.error(f"❌ Cypher query failed: {e}")
             raise

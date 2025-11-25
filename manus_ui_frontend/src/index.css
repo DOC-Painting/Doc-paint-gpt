@@ -1,3 +1,12 @@
+/*
+  Phenomenal Glassmorphic + Neumorphic UI
+  Colors:
+  - Base: #2e2e2e (Carbon Core)
+  - Gradient: #1f3fb3 (Midnight Grid)
+  - Accent/Glow: #01b2b2 (Cyan Pulse)
+  - Text/Light: #ffffff (Pure Signal)
+*/
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -5,64 +14,131 @@
 @layer base {
   body {
     margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Inter', sans-serif;
-    background: #0a0f1e;
-    color: #e5e7eb;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', sans-serif;
+    
+    /* FOUNDATION: 
+      Use Carbon Core as the base, with subtle gradients of Midnight Grid 
+      and Cyan Pulse to create a deep, dynamic background.
+    */
+    background-color: #2e2e2e; /* Carbon Core */
+    background-image: 
+      /* Top-left Midnight Grid "nebula" */
+      radial-gradient(circle at 15% 25%, rgba(31, 63, 179, 0.3), transparent 50%),
+      /* Bottom-right Cyan Pulse "glow" */
+      radial-gradient(circle at 75% 80%, rgba(1, 178, 178, 0.15), transparent 60%);
+    
+    color: #ffffff; /* Pure Signal */
     overflow: hidden;
   }
 }
 
 @layer utilities {
-  .glass {
-    background: rgba(15, 23, 42, 0.6);
+  /* GLASS PANELS: 
+    Subtle, light-diffusing glass. Sits on the dark background.
+  */
+  .glass-panel {
+    background: rgba(255, 255, 255, 0.03); /* Extremely subtle */
     backdrop-filter: blur(20px) saturate(180%);
     -webkit-backdrop-filter: blur(20px) saturate(180%);
-    border: 1px solid rgba(148, 163, 184, 0.1);
-    box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.3);
+    border: 1px solid rgba(255, 255, 255, 0.08); /* Faint light edge */
+    border-radius: 16px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3); /* Deeper shadow */
   }
-  
-  .glass-dark {
-    background: rgba(15, 23, 42, 0.4);
-    backdrop-filter: blur(20px) saturate(180%);
-    -webkit-backdrop-filter: blur(20px) saturate(180%);
-    border: 1px solid rgba(148, 163, 184, 0.1);
-    box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.2);
+
+  /* NEUMORPHIC CONTROLS: 
+    Sits *on* the glass panels.
+    Light source is Pure Signal, shadow is Carbon Core.
+  */
+  .neo-raised {
+    background: transparent; /* Let parent gradient show through! */
+    box-shadow: 
+      /* Soft white highlight (top-left) */
+      -6px -6px 20px rgba(255, 255, 255, 0.1),
+      /* Deep shadow for depth */
+      6px 6px 20px rgba(0, 0, 0, 0.3),
+      /* Ambient glow */
+      0 8px 32px rgba(0, 0, 0, 0.2);
+    border-radius: 12px;
+    border: none;
+    transition: all 0.2s ease-out;
   }
-  
-  .glass-hover {
-    transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-  }
-  
-  .glass-hover:hover {
-    background: rgba(30, 41, 59, 0.7);
-    border-color: rgba(148, 163, 184, 0.2);
+
+  /* INTERACTION (THE "PHENOMENAL" PART):
+    On hover, we add the CYAN PULSE glow!
+  */
+  .neo-raised:hover {
     transform: translateY(-2px);
-    box-shadow: 0 12px 40px 0 rgba(0, 0, 0, 0.4);
+    box-shadow: 
+      -6px -6px 20px rgba(255, 255, 255, 0.15), /* Brighter highlight */
+      6px 6px 20px rgba(0, 0, 0, 0.3), /* Dark */
+      /* THE CYAN GLOW - Enhanced! */
+      0 0 30px rgba(6, 182, 212, 0.5),
+      0 0 60px rgba(6, 182, 212, 0.3);
   }
-  
-  .teal-glow {
-    box-shadow: 0 0 30px rgba(20, 184, 166, 0.3);
+
+  /* On active, we "press" it in. */
+  .neo-raised:active,
+  .neo-pressed {
+    transform: translateY(0);
+    background: rgba(0, 0, 0, 0.2); /* Subtle darken for pressed state */
+    box-shadow: 
+      /* Inset dark shadow */
+      inset -4px -4px 8px rgba(0, 0, 0, 0.3),
+      /* Inset light shadow */
+      inset 4px 4px 8px rgba(255, 255, 255, 0.05);
   }
-  
-  /* Animated border gradient */
-  .panel-active {
+
+  /* TEXT UTILITIES:
+    Using the color palette for text.
+  */
+  .text-high-contrast {
+    color: #ffffff; /* Pure Signal */
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+  }
+
+  .text-subtle {
+    color: rgba(255, 255, 255, 0.6);
+  }
+
+  /* Animated accent text using our palette */
+  .text-accent-animated {
+    background: linear-gradient(90deg, 
+      #01b2b2, /* Cyan Pulse */
+      #1f3fb3, /* Midnight Grid */
+      #01b2b2); /* Cyan Pulse */
+    background-size: 200% auto;
+    background-clip: text;
+    -webkit-background-clip: text;
+    color: transparent;
+    animation: text-shine 4s linear infinite;
+  }
+
+  @keyframes text-shine {
+    to {
+      background-position: -200% center;
+    }
+  }
+
+  /* ACTIVE PANEL INDICATOR:
+    A spinning border using the accent colors.
+  */
+  .panel-active-glow {
     position: relative;
   }
   
-  .panel-active::before {
+  .panel-active-glow::before {
     content: '';
     position: absolute;
-    inset: -1px;
-    border-radius: 1rem;
-    padding: 1px;
-    background: linear-gradient(
-      90deg,
-      rgba(20, 184, 166, 0.5),
-      rgba(6, 182, 212, 0.5),
-      rgba(59, 130, 246, 0.5),
-      rgba(20, 184, 166, 0.5)
-    );
+    inset: -2px; /* Controls the thickness */
+    border-radius: 18px; /* Panel radius (16px) + inset (2px) */
+    padding: 2px;
+    background: linear-gradient(90deg, 
+      #01b2b2, /* Cyan Pulse */
+      #1f3fb3, /* Midnight Grid */
+      #01b2b2); /* Cyan Pulse */
+    background-size: 200% auto;
     -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
     -webkit-mask-composite: xor;
     mask-composite: exclude;
     animation: border-spin 3s linear infinite;
@@ -70,11 +146,11 @@
   }
   
   @keyframes border-spin {
-    0% {
-      background-position: 0% 50%;
+    from {
+      background-position: 0% center;
     }
-    100% {
-      background-position: 200% 50%;
+    to {
+      background-position: -200% center;
     }
   }
 }

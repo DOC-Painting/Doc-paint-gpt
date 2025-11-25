@@ -24,6 +24,8 @@ class EvidenceType(Enum):
     YOUTUBE_SEARCH_RESULT = "youtube_search_result"
     TOOL_OUTPUT = "tool_output"
     BROWSER_ACTION = "browser_action"
+    PERFORMANCE_REPORT = "performance_report"
+    SECURITY_REPORT = "security_report"
 
 
 @dataclass
@@ -386,6 +388,155 @@ class EvidenceCollector:
             
         except Exception as e:
             logger.error(f"❌ Failed to collect browser action evidence: {e}")
+            raise
+
+    async def collect_performance_report(
+        self,
+        session_id: str,
+        url: str,
+        metrics: Dict[str, Any]
+    ) -> Evidence:
+        """Collect Chrome DevTools performance metrics as evidence."""
+        try:
+            timestamp = datetime.now().isoformat()
+            evidence_id = self.generate_evidence_id(url or "performance://report", timestamp, "performance_report")
+            domain = self._extract_domain(url) if url else "devtools"
+
+            navigation = metrics.get("navigation", {})
+            paints = metrics.get("paints", [])
+            summary_parts = []
+            if navigation:
+                fcp = navigation.get("domContentLoadedEventEnd") or navigation.get("domContentLoadedEventStart")
+                load = navigation.get("loadEventEnd")
+                if fcp is not None:
+                    summary_parts.append(f"DOM Content Loaded at {fcp}ms")
+                if load is not None:
+                    summary_parts.append(f"Load event at {load}ms")
+            if paints:
+                summary_parts.append(f"Paint events: {', '.join(p['name'] for p in paints[:3])}")
+
+            resource_summary = metrics.get("resourceSummary", {})
+            top_transfer = resource_summary.get("totalTransferSize")
+            if top_transfer:
+                summary_parts.append(f"Total transfer {int(top_transfer)} bytes")
+
+            summary = "; ".join(summary_parts) if summary_parts else "Chrome DevTools performance capture"
+
+            evidence = Evidence(
+                evidence_id=evidence_id,
+                evidence_type=EvidenceType.PERFORMANCE_REPORT,
+                source_url=url or "chrome-devtools://performance",
+                title=f"Performance audit for {domain}",
+                summary=summary,
+                snippet_or_transcript=json.dumps(metrics, indent=2)[:10000],
+                screenshot_path=None,
+                captured_at=timestamp,
+                tool_metadata={
+                    "metrics": metrics,
+                    "navigation_entry": navigation,
+                    "paint_events": paints,
+                    "resource_summary": resource_summary
+                },
+                domain=domain,
+                size_bytes=len(json.dumps(metrics))
+            )
+
+            await self._store_evidence(session_id, evidence)
+            logger.info(f"📊 Collected performance report evidence: {evidence_id} for {domain}")
+            return evidence
+
+        except Exception as e:
+            logger.error(f"❌ Failed to collect performance report evidence: {e}")
+            raise
+
+    async def collect_security_report(
+        self,
+        session_id: str,
+        url: str,
+        report: Dict[str, Any]
+    ) -> Evidence:
+        """Collect Chrome DevTools security audit results as evidence."""
+        try:
+            timestamp = datetime.now().isoformat()
+            evidence_id = self.generate_evidence_id(url or "security://report", timestamp, "security_report")
+            domain = self._extract_domain(url) if url else "devtools"
+
+            security_state = (
+                report.get("securityState")
+                or report.get("overallSecurityState")
+                or report.get("state")
+            )
+            is_secure = report.get("secure") or report.get("isSecure")
+            issues = report.get("issues") or report.get("findings") or []
+
+            severity_counts: Dict[str, int] = {}
+            top_issue_summaries: List[str] = []
+
+            if isinstance(issues, list):
+                for issue in issues:
+                    severity = issue.get("severity") or issue.get("level") or "unknown"
+                    severity_str = str(severity).lower()
+                    severity_counts[severity_str] = severity_counts.get(severity_str, 0) + 1
+
+                    description = (
+                        issue.get("description")
+                        or issue.get("summary")
+                        or issue.get("message")
+                    )
+                    if description:
+                        prefix = severity_str.upper() if severity_str != "unknown" else "ISSUE"
+                        top_issue_summaries.append(f"[{prefix}] {description}")
+            else:
+                # If issues data is not a list, include a simple representation.
+                severity_counts["unknown"] = 1
+                top_issue_summaries.append(str(issues))
+
+            summary_parts: List[str] = []
+            if security_state:
+                summary_parts.append(f"Security state: {security_state}")
+            if is_secure is not None:
+                summary_parts.append("Site secure" if is_secure else "Site insecure")
+            if severity_counts:
+                summary_parts.append(
+                    "Issues by severity: "
+                    + ", ".join(f"{key}={value}" for key, value in severity_counts.items())
+                )
+
+            summary = (
+                "; ".join(summary_parts)
+                if summary_parts
+                else "Chrome DevTools security audit"
+            )
+
+            snippet_lines = top_issue_summaries[:5]
+            snippet = "\n".join(snippet_lines) if snippet_lines else json.dumps(report, indent=2)[:10000]
+
+            evidence = Evidence(
+                evidence_id=evidence_id,
+                evidence_type=EvidenceType.SECURITY_REPORT,
+                source_url=url or "chrome-devtools://security",
+                title=f"Security audit for {domain}",
+                summary=summary,
+                snippet_or_transcript=snippet,
+                screenshot_path=None,
+                captured_at=timestamp,
+                tool_metadata={
+                    "security_report": report,
+                    "issues": issues,
+                    "severity_counts": severity_counts,
+                    "security_state": security_state,
+                    "is_secure": is_secure,
+                },
+                domain=domain,
+                size_bytes=len(json.dumps(report))
+            )
+
+            await self._store_evidence(session_id, evidence)
+            logger.info(f"🔐 Collected security report evidence: {evidence_id} for {domain}")
+            return evidence
+
+        except Exception as e:
+            logger.error(f"❌ Failed to collect security report evidence: {e}")
             raise
     
     async def _store_evidence(self, session_id: str, evidence: Evidence):

@@ -211,6 +211,28 @@ class EvidenceNormalizer:
             content = raw_evidence.get("snippet_or_transcript", "") or raw_evidence.get("title", "")
         elif evidence_type == "tool_output":
             content = json.dumps(raw_evidence.get("tool_metadata", {}), indent=2)
+        elif evidence_type == "performance_report":
+            metrics = raw_evidence.get("tool_metadata", {}).get("metrics")
+            if not metrics and isinstance(raw_evidence.get("snippet_or_transcript"), str):
+                try:
+                    metrics = json.loads(raw_evidence.get("snippet_or_transcript"))
+                except json.JSONDecodeError:
+                    metrics = None
+            if metrics:
+                content = json.dumps(metrics, indent=2)
+            else:
+                content = raw_evidence.get("snippet_or_transcript", "")
+        elif evidence_type == "security_report":
+            report_payload = raw_evidence.get("tool_metadata", {}).get("security_report")
+            if not report_payload and isinstance(raw_evidence.get("snippet_or_transcript"), str):
+                try:
+                    report_payload = json.loads(raw_evidence.get("snippet_or_transcript"))
+                except json.JSONDecodeError:
+                    report_payload = None
+            if report_payload:
+                content = json.dumps(report_payload, indent=2)
+            else:
+                content = raw_evidence.get("snippet_or_transcript", "")
         else:
             content = str(raw_evidence)
         
@@ -543,7 +565,9 @@ class EvidenceNormalizer:
             "youtube_transcript": "video_content",
             "youtube_search_result": "video_search_result",
             "tool_output": "execution_result",
-            "browser_action": "interaction_log"
+            "browser_action": "interaction_log",
+            "performance_report": "performance_metrics",
+            "security_report": "security_findings"
         }
         
         return type_mapping.get(evidence_type, "unknown")

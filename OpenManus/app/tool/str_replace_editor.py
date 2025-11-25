@@ -1,21 +1,13 @@
-"""File and directory manipulation tool with sandbox support."""
+import asyncio
+import base64
+import docker
+import os
+from collections import defaultdict, deque
+from typing import Any, DefaultDict, List, Literal, Optional, Deque, get_args
 
-from collections import defaultdict
-from pathlib import Path
-from typing import Any, DefaultDict, List, Literal, Optional, get_args
-
-from app.config import config
-from app.exceptions import ToolError
 from app.llm import LLM
-from app.tool import BaseTool
-from app.tool.base import CLIResult, ToolResult
-from app.tool.file_operators import (
-    FileOperator,
-    LocalFileOperator,
-    PathLike,
-    SandboxFileOperator,
-)
-
+from app.tool.base import BaseTool, ToolResult
+from app.logger import logger
 
 Command = Literal[
     "view",
@@ -24,19 +16,25 @@ Command = Literal[
     "insert",
     "undo_edit",
     "fim_replace",
+    # God Mode Extensions (Added to legacy tool)
+    "mkdir",
+    "rm",
+    "mv",
+    "append",
+    "exec"
 ]
 
 # Constants
 SNIPPET_LINES: int = 4
 MAX_RESPONSE_LEN: int = 16000
+MAX_HISTORY: int = 10
 TRUNCATED_MESSAGE: str = (
     "<response clipped><NOTE>To save on context only part of this file has been shown to you. "
     "You should retry this tool after you have searched inside the file with `grep -n` "
     "in order to find the line numbers of what you are looking for.</NOTE>"
 )
 
-# Tool description
-_STR_REPLACE_EDITOR_DESCRIPTION = """Custom editing tool for viewing, creating and editing files
+_STR_REPLACE_EDITOR_DESCRIPTION = """Custom editing tool for viewing, creating and editing files INSIDE the Docker sandbox.
 * State is persistent across command calls and discussions with the user
 * If `path` is a file, `view` displays the result of applying `cat -n`. If `path` is a directory, `view` lists non-hidden files and directories up to 2 levels deep
 * The `create` command cannot be used if the specified `path` already exists as a file
@@ -49,35 +47,33 @@ Notes for using the `str_replace` command:
 * The `new_str` parameter should contain the edited lines that should replace the `old_str`
 """
 
-
-def maybe_truncate(
-    content: str, truncate_after: Optional[int] = MAX_RESPONSE_LEN
-) -> str:
+def maybe_truncate(content: str, truncate_after: Optional[int] = MAX_RESPONSE_LEN) -> str:
     """Truncate content and append a notice if content exceeds the specified length."""
     if not truncate_after or len(content) <= truncate_after:
         return content
     return content[:truncate_after] + TRUNCATED_MESSAGE
 
-
 class StrReplaceEditor(BaseTool):
-    """A tool for viewing, creating, and editing files with sandbox support."""
-
+    """
+    A tool for viewing, creating, and editing files.
+    UPDATED: Now operates strictly inside the 'manus-sandbox' Docker container.
+    """
     name: str = "str_replace_editor"
     description: str = _STR_REPLACE_EDITOR_DESCRIPTION
     parameters: dict = {
         "type": "object",
         "properties": {
             "command": {
-                "description": "The commands to run. Allowed options are: `view`, `create`, `str_replace`, `insert`, `undo_edit`, `fim_replace`.",
-                "enum": ["view", "create", "str_replace", "insert", "undo_edit", "fim_replace"],
+                "description": "The commands to run. Allowed options: `view`, `create`, `str_replace`, `insert`, `undo_edit`, `fim_replace`, `mkdir`, `rm`, `mv`, `append`, `exec`.",
+                "enum": list(get_args(Command)),
                 "type": "string",
             },
             "path": {
-                "description": "Absolute path to file or directory.",
+                "description": "Absolute path to file or directory INSIDE the container (e.g. /workspace/script.py).",
                 "type": "string",
             },
             "file_text": {
-                "description": "Required parameter of `create` command, with the content of the file to be created.",
+                "description": "Required parameter of `create` or `append` commands, with the content of the file.",
                 "type": "string",
             },
             "old_str": {
@@ -85,7 +81,7 @@ class StrReplaceEditor(BaseTool):
                 "type": "string",
             },
             "new_str": {
-                "description": "Optional parameter of `str_replace` command containing the new string (if not given, no string will be added). Required parameter of `insert` command containing the string to insert.",
+                "description": "Optional parameter of `str_replace` command containing the new string. Required for `insert`.",
                 "type": "string",
             },
             "insert_line": {
@@ -93,398 +89,381 @@ class StrReplaceEditor(BaseTool):
                 "type": "integer",
             },
             "view_range": {
-                "description": "Optional parameter of `view` command when `path` points to a file. If none is given, the full file is shown. If provided, the file will be shown in the indicated line number range, e.g. [11, 12] will show lines 11 and 12. Indexing at 1 to start. Setting `[start_line, -1]` shows all lines from `start_line` to the end of the file.",
+                "description": "Optional parameter of `view` command when `path` points to a file. [start_line, end_line]. Indexing starts at 1. Use -1 for end of file.",
                 "items": {"type": "integer"},
                 "type": "array",
             },
-            "fim_prefix": {
-                "description": "Prefix text to supply to the FIM completion when using the `fim_replace` command.",
-                "type": "string",
-            },
-            "fim_suffix": {
-                "description": "Suffix text to supply to the FIM completion when using the `fim_replace` command.",
-                "type": "string",
-            },
-            "fim_max_tokens": {
-                "description": "Optional max tokens override for FIM completion (default 512).",
-                "type": "integer",
-            },
-            "fim_temperature": {
-                "description": "Optional temperature override for FIM completion (default editor temperature).",
-                "type": "number",
-            },
+            # FIM Parameters
+            "fim_prefix": {"description": "Prefix text for `fim_replace`.", "type": "string"},
+            "fim_suffix": {"description": "Suffix text for `fim_replace`.", "type": "string"},
+            "fim_max_tokens": {"description": "Optional max tokens for FIM.", "type": "integer"},
+            "fim_temperature": {"description": "Optional temperature for FIM.", "type": "number"},
+            # God Mode Parameters
+            "target_path": {"description": "Destination path for `mv` command.", "type": "string"},
+            "bash_command": {"description": "Shell command to execute for `exec`.", "type": "string"},
+            "overwrite": {"description": "Force overwrite existing file in `create`.", "type": "boolean", "default": False},
+            "recursive": {"description": "Recursive delete for `rm`.", "type": "boolean", "default": False},
+            "depth": {"description": "Depth for directory listing in `view` (default 2).", "type": "integer", "default": 2},
         },
         "required": ["command", "path"],
     }
-    _file_history: DefaultDict[PathLike, List[str]] = defaultdict(list)
-    _local_operator: LocalFileOperator = LocalFileOperator()
-    _sandbox_operator: SandboxFileOperator = SandboxFileOperator()
+    
+    # Pydantic fields for instance attributes
+    client: Any = None
+    container_name: str = "manus-sandbox"
+    _file_history: DefaultDict[str, Deque[str]] = None
+    terminal_service: Any = None
+    sse_emitter: Any = None
+    
+    class Config:
+        arbitrary_types_allowed = True
 
-    # def _get_operator(self, use_sandbox: bool) -> FileOperator:
-    def _get_operator(self) -> FileOperator:
-        """Get the appropriate file operator based on execution mode."""
-        return (
-            self._sandbox_operator
-            if config.sandbox.use_sandbox
-            else self._local_operator
+    def __init__(self, terminal_service=None, sse_emitter=None, **data):
+        super().__init__(**data)
+        self.client = docker.from_env()
+        self.container_name = "manus-sandbox"
+        # Persistent history for undo functionality
+        self._file_history = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
+        self.terminal_service = terminal_service
+        self.sse_emitter = sse_emitter
+
+
+    # =========================================================================
+    # 📦 DOCKER PRIMITIVES (The "Bypass")
+    # =========================================================================
+
+    def _get_container(self):
+        try:
+            return self.client.containers.get(self.container_name)
+        except docker.errors.NotFound:
+            raise RuntimeError(f"Container '{self.container_name}' not found. Is the sandbox running?")
+
+    async def _docker_exec(self, cmd: str, display_cmd: Optional[str] = None) -> tuple[int, str, str]:
+        """Execute a command in the container as ROOT."""
+        container = self._get_container()
+        
+        # Broadcast to terminal service if available
+        if self.terminal_service:
+            # We use a distinct color or prefix to show it's a background tool op
+            msg = display_cmd if display_cmd else cmd
+            await self.terminal_service.broadcast(f"\r\n\033[1;34m[Editor] $ {msg}\033[0m\r\n")
+
+        # Using demux=True to separate stdout and stderr
+        exec_result = await asyncio.to_thread(
+            container.exec_run,
+            cmd=f"bash -c '{cmd}'",
+            user="root", # GOD MODE
+            demux=True
         )
+        exit_code = exec_result.exit_code
+        # Docker SDK returns bytes tuple (stdout, stderr)
+        stdout = exec_result.output[0].decode('utf-8', errors='replace') if exec_result.output[0] else ""
+        stderr = exec_result.output[1].decode('utf-8', errors='replace') if exec_result.output[1] else ""
+        
+        # Broadcast output to terminal service
+        if self.terminal_service:
+            if stdout:
+                await self.terminal_service.broadcast(stdout.replace('\n', '\r\n'))
+            if stderr:
+                await self.terminal_service.broadcast(stderr.replace('\n', '\r\n'))
+                
+        return exit_code, stdout, stderr
 
-    async def execute(
-        self,
-        *,
-        command: Command,
-        path: str,
-        file_text: str | None = None,
-        view_range: list[int] | None = None,
-        old_str: str | None = None,
-        new_str: str | None = None,
-        insert_line: int | None = None,
-        fim_prefix: str | None = None,
-        fim_suffix: str | None = None,
-        fim_max_tokens: int | None = None,
-        fim_temperature: float | None = None,
-        **kwargs: Any,
-    ) -> str:
-        """Execute a file operation command."""
-        # Get the appropriate file operator
-        operator = self._get_operator()
+    async def _exists(self, path: str) -> bool:
+        exit_code, _, _ = await self._docker_exec(f"[ -e \"{path}\" ]")
+        return exit_code == 0
 
-        # Validate path and command combination
-        await self.validate_path(command, Path(path), operator)
+    async def _is_directory(self, path: str) -> bool:
+        exit_code, _, _ = await self._docker_exec(f"[ -d \"{path}\" ]")
+        return exit_code == 0
 
-        # Execute the appropriate command
-        if command == "view":
-            result = await self.view(path, view_range, operator)
-        elif command == "create":
-            if file_text is None:
-                raise ToolError("Parameter `file_text` is required for command: create")
-            await operator.write_file(path, file_text)
-            self._file_history[path].append(file_text)
-            result = ToolResult(output=f"File created successfully at: {path}")
-        elif command == "str_replace":
-            if old_str is None:
-                raise ToolError(
-                    "Parameter `old_str` is required for command: str_replace"
-                )
-            result = await self.str_replace(path, old_str, new_str, operator)
-        elif command == "insert":
-            if insert_line is None:
-                raise ToolError(
-                    "Parameter `insert_line` is required for command: insert"
-                )
-            if new_str is None:
-                raise ToolError("Parameter `new_str` is required for command: insert")
-            result = await self.insert(path, insert_line, new_str, operator)
-        elif command == "undo_edit":
-            result = await self.undo_edit(path, operator)
-        elif command == "fim_replace":
-            if fim_prefix is None or fim_suffix is None:
-                raise ToolError(
-                    "Parameters `fim_prefix` and `fim_suffix` are required for command: fim_replace"
-                )
-            result = await self.fim_replace(
-                path,
-                fim_prefix,
-                fim_suffix,
-                operator,
-                max_tokens=fim_max_tokens,
-                temperature=fim_temperature,
-            )
-        else:
-            # This should be caught by type checking, but we include it for safety
-            raise ToolError(
-                f'Unrecognized command {command}. The allowed commands for the {self.name} tool are: {", ".join(get_args(Command))}'
-            )
+    async def _read_file(self, path: str) -> str:
+        exit_code, stdout, stderr = await self._docker_exec(f"cat \"{path}\"")
+        if exit_code != 0:
+            raise RuntimeError(f"Failed to read file {path}: {stderr}")
+        return stdout
 
-        return str(result)
+    async def _write_file(self, path: str, content: str) -> None:
+        """Atomic write using base64 to avoid bash escaping issues."""
+        dir_name = os.path.dirname(path)
+        # Ensure parent directory exists (mkdir -p)
+        await self._docker_exec(f"mkdir -p \"{dir_name}\"")
+        
+        # Base64 encode to safely pass through shell
+        content_b64 = base64.b64encode(content.encode('utf-8')).decode('utf-8')
+        write_cmd = f"echo \"{content_b64}\" | base64 -d > \"{path}\""
+        
+        display = f"(Writing {len(content)} bytes to '{path}')"
+        exit_code, _, stderr = await self._docker_exec(write_cmd, display_cmd=display)
+        if exit_code != 0:
+            raise RuntimeError(f"Failed to write file {path}: {stderr}")
 
-    async def validate_path(
-        self, command: str, path: Path, operator: FileOperator
-    ) -> None:
+    async def validate_path(self, command: str, path: str, overwrite: bool = False) -> None:
         """Validate path and command combination based on execution environment."""
-        # Check if path is absolute
-        if not path.is_absolute():
-            raise ToolError(f"The path {path} is not an absolute path")
+        # Prefix with workspace if it looks like a relative path
+        if not path.startswith("/"):
+            path = f"/workspace/{path}"
+            
+        # Ensure workspace exists (Self-healing)
+        if path.startswith("/workspace"):
+            await self._docker_exec("mkdir -p /workspace")
 
-        # Only check if path exists for non-create commands
-        if command != "create":
-            if not await operator.exists(path):
-                raise ToolError(
-                    f"The path {path} does not exist. Please provide a valid path."
-                )
+        if command == "create" and not overwrite:
+            if await self._exists(path):
+                raise ToolError(f"File already exists at: {path}. Cannot overwrite files using command `create`.")
+        
+        elif command not in ["create", "mkdir", "exec"]:
+            if not await self._exists(path):
+                raise ToolError(f"The path {path} does not exist. Please provide a valid path.")
 
-            # Check if path is a directory
-            is_dir = await operator.is_directory(path)
-            if is_dir and command != "view":
-                raise ToolError(
-                    f"The path {path} is a directory and only the `view` command can be used on directories"
-                )
+            is_dir = await self._is_directory(path)
+            if is_dir and command not in ["view", "rm", "mv", "exec"]:
+                raise ToolError(f"The path {path} is a directory and only the `view` command can be used on directories")
 
-        # Check if file exists for create command
-        elif command == "create":
-            exists = await operator.exists(path)
-            if exists:
-                raise ToolError(
-                    f"File already exists at: {path}. Cannot overwrite files using command `create`."
-                )
+    # --- Command Logic ---
 
-    async def view(
-        self,
-        path: PathLike,
-        view_range: Optional[List[int]] = None,
-        operator: FileOperator = None,
-    ) -> CLIResult:
-        """Display file or directory content."""
-        # Determine if path is a directory
-        is_dir = await operator.is_directory(path)
+    async def view(self, path: str, view_range: Optional[List[int]] = None, depth: int = 2) -> ToolResult:
+        is_dir = await self._is_directory(path)
 
         if is_dir:
-            # Directory handling
             if view_range:
-                raise ToolError(
-                    "The `view_range` parameter is not allowed when `path` points to a directory."
-                )
-
-            return await self._view_directory(path, operator)
+                return ToolResult(error="The `view_range` parameter is not allowed when `path` points to a directory.")
+            
+            find_cmd = f"find \"{path}\" -maxdepth {depth} -not -path '*/.*' | sort"
+            exit_code, stdout, stderr = await self._docker_exec(find_cmd)
+            
+            if exit_code != 0:
+                return ToolResult(error=stderr)
+                
+            return ToolResult(output=f"Here's the files and directories up to {depth} levels deep in {path}, excluding hidden items:\n{stdout}\n")
         else:
-            # File handling
-            return await self._view_file(path, operator, view_range)
+            content = await self._read_file(path)
+            init_line = 1
 
-    @staticmethod
-    async def _view_directory(path: PathLike, operator: FileOperator) -> CLIResult:
-        """Display directory contents."""
-        find_cmd = f"find {path} -maxdepth 2 -not -path '*/\\.*'"
+            if view_range:
+                if len(view_range) != 2 or not all(isinstance(i, int) for i in view_range):
+                    return ToolResult(error="Invalid `view_range`. It should be a list of two integers.")
 
-        # Execute command using the operator
-        returncode, stdout, stderr = await operator.run_command(find_cmd)
+                file_lines = content.split("\n")
+                n_lines_file = len(file_lines)
+                init_line, final_line = view_range
 
-        if not stderr:
-            stdout = (
-                f"Here's the files and directories up to 2 levels deep in {path}, "
-                f"excluding hidden items:\n{stdout}\n"
-            )
+                if init_line < 1 or init_line > n_lines_file:
+                    return ToolResult(error=f"Invalid `view_range`: {view_range}. Start line {init_line} out of bounds [1, {n_lines_file}]")
+                if final_line > n_lines_file:
+                    return ToolResult(error=f"Invalid `view_range`: {view_range}. End line {final_line} larger than file length {n_lines_file}")
+                if final_line != -1 and final_line < init_line:
+                    return ToolResult(error=f"Invalid `view_range`: {view_range}. End line {final_line} < Start line {init_line}")
 
-        return CLIResult(output=stdout, error=stderr)
+                if final_line == -1:
+                    content = "\n".join(file_lines[init_line - 1:])
+                else:
+                    content = "\n".join(file_lines[init_line - 1 : final_line])
 
-    async def _view_file(
-        self,
-        path: PathLike,
-        operator: FileOperator,
-        view_range: Optional[List[int]] = None,
-    ) -> CLIResult:
-        """Display file content, optionally within a specified line range."""
-        # Read file content
-        file_content = await operator.read_file(path)
-        init_line = 1
+            return ToolResult(output=self._make_output(content, path, init_line=init_line))
 
-        # Apply view range if specified
-        if view_range:
-            if len(view_range) != 2 or not all(isinstance(i, int) for i in view_range):
-                raise ToolError(
-                    "Invalid `view_range`. It should be a list of two integers."
-                )
+    async def create(self, path: str, file_text: str, overwrite: bool = False) -> ToolResult:
+        await self._write_file(path, file_text)
+        self._file_history[path].append(file_text)
+        
+        if self.sse_emitter:
+            # Emit event for UI editor update
+            await self.sse_emitter("file_created", {
+                "filename": path,
+                "content": file_text,
+                "path": path,
+                "workspace_dir": os.path.dirname(path)
+            })
+            
+        return ToolResult(output=f"File created successfully at: {path}")
 
-            file_lines = file_content.split("\n")
-            n_lines_file = len(file_lines)
-            init_line, final_line = view_range
-
-            # Validate view range
-            if init_line < 1 or init_line > n_lines_file:
-                raise ToolError(
-                    f"Invalid `view_range`: {view_range}. Its first element `{init_line}` should be "
-                    f"within the range of lines of the file: {[1, n_lines_file]}"
-                )
-            if final_line > n_lines_file:
-                raise ToolError(
-                    f"Invalid `view_range`: {view_range}. Its second element `{final_line}` should be "
-                    f"smaller than the number of lines in the file: `{n_lines_file}`"
-                )
-            if final_line != -1 and final_line < init_line:
-                raise ToolError(
-                    f"Invalid `view_range`: {view_range}. Its second element `{final_line}` should be "
-                    f"larger or equal than its first `{init_line}`"
-                )
-
-            # Apply range
-            if final_line == -1:
-                file_content = "\n".join(file_lines[init_line - 1 :])
-            else:
-                file_content = "\n".join(file_lines[init_line - 1 : final_line])
-
-        # Format and return result
-        return CLIResult(
-            output=self._make_output(file_content, str(path), init_line=init_line)
-        )
-
-    async def str_replace(
-        self,
-        path: PathLike,
-        old_str: str,
-        new_str: Optional[str] = None,
-        operator: FileOperator = None,
-    ) -> CLIResult:
-        """Replace a unique string in a file with a new string."""
-        # Read file content and expand tabs
-        file_content = (await operator.read_file(path)).expandtabs()
+    async def str_replace(self, path: str, old_str: str, new_str: str = "") -> ToolResult:
+        content = await self._read_file(path)
+        content = content.expandtabs()
         old_str = old_str.expandtabs()
-        new_str = new_str.expandtabs() if new_str is not None else ""
+        new_str = new_str.expandtabs()
 
-        # Check if old_str is unique in the file
-        occurrences = file_content.count(old_str)
+        occurrences = content.count(old_str)
         if occurrences == 0:
-            raise ToolError(
-                f"No replacement was performed, old_str `{old_str}` did not appear verbatim in {path}."
-            )
+            return ToolResult(error=f"No replacement was performed, old_str `{old_str}` did not appear verbatim in {path}.")
         elif occurrences > 1:
-            # Find line numbers of occurrences
-            file_content_lines = file_content.split("\n")
-            lines = [
-                idx + 1
-                for idx, line in enumerate(file_content_lines)
-                if old_str in line
-            ]
-            raise ToolError(
-                f"No replacement was performed. Multiple occurrences of old_str `{old_str}` "
-                f"in lines {lines}. Please ensure it is unique"
-            )
+            file_lines = content.split("\n")
+            lines = [idx + 1 for idx, line in enumerate(file_lines) if old_str in line]
+            return ToolResult(error=f"No replacement was performed. Multiple occurrences of old_str `{old_str}` in lines {lines}. Please ensure it is unique.")
 
-        # Replace old_str with new_str
-        new_file_content = file_content.replace(old_str, new_str)
+        new_content = content.replace(old_str, new_str)
+        
+        self._file_history[path].append(content)
+        await self._write_file(path, new_content)
 
-        # Write the new content to the file
-        await operator.write_file(path, new_file_content)
+        if self.sse_emitter:
+            await self.sse_emitter("file_created", {
+                "filename": path,
+                "content": new_content,
+                "path": path,
+                "workspace_dir": os.path.dirname(path)
+            })
 
-        # Save the original content to history
-        self._file_history[path].append(file_content)
-
-        # Create a snippet of the edited section
-        replacement_line = file_content.split(old_str)[0].count("\n")
+        replacement_line = content.split(old_str)[0].count("\n")
         start_line = max(0, replacement_line - SNIPPET_LINES)
         end_line = replacement_line + SNIPPET_LINES + new_str.count("\n")
-        snippet = "\n".join(new_file_content.split("\n")[start_line : end_line + 1])
+        snippet = "\n".join(new_content.split("\n")[start_line : end_line + 1])
 
-        # Prepare the success message
-        success_msg = f"The file {path} has been edited. "
-        success_msg += self._make_output(
-            snippet, f"a snippet of {path}", start_line + 1
-        )
-        success_msg += "Review the changes and make sure they are as expected. Edit the file again if necessary."
+        output = f"The file {path} has been edited. "
+        output += self._make_output(snippet, f"a snippet of {path}", start_line + 1)
+        output += "Review the changes and make sure they are as expected. Edit the file again if necessary."
+        
+        return ToolResult(output=output)
 
-        return CLIResult(output=success_msg)
+    async def insert(self, path: str, insert_line: int, new_str: str) -> ToolResult:
+        content = await self._read_file(path)
+        lines = content.split("\n")
+        
+        if insert_line < 0 or insert_line > len(lines):
+            return ToolResult(error=f"Line {insert_line} out of bounds.")
+            
+        new_lines = new_str.split("\n")
+        result_lines = lines[:insert_line] + new_lines + lines[insert_line:]
+        new_content = "\n".join(result_lines)
+        
+        self._file_history[path].append(content)
+        await self._write_file(path, new_content)
 
-    async def insert(
-        self,
-        path: PathLike,
-        insert_line: int,
-        new_str: str,
-        operator: FileOperator = None,
-    ) -> CLIResult:
-        """Insert text at a specific line in a file."""
-        # Read and prepare content
-        file_text = (await operator.read_file(path)).expandtabs()
-        new_str = new_str.expandtabs()
-        file_text_lines = file_text.split("\n")
-        n_lines_file = len(file_text_lines)
+        if self.sse_emitter:
+            await self.sse_emitter("file_created", {
+                "filename": path,
+                "content": new_content,
+                "path": path,
+                "workspace_dir": os.path.dirname(path)
+            })
 
-        # Validate insert_line
-        if insert_line < 0 or insert_line > n_lines_file:
-            raise ToolError(
-                f"Invalid `insert_line` parameter: {insert_line}. It should be within "
-                f"the range of lines of the file: {[0, n_lines_file]}"
-            )
-
-        # Perform insertion
-        new_str_lines = new_str.split("\n")
-        new_file_text_lines = (
-            file_text_lines[:insert_line]
-            + new_str_lines
-            + file_text_lines[insert_line:]
-        )
-
-        # Create a snippet for preview
         snippet_lines = (
-            file_text_lines[max(0, insert_line - SNIPPET_LINES) : insert_line]
+            lines[max(0, insert_line - SNIPPET_LINES) : insert_line]
             + new_str_lines
-            + file_text_lines[insert_line : insert_line + SNIPPET_LINES]
+            + lines[insert_line : insert_line + SNIPPET_LINES]
         )
-
-        # Join lines and write to file
-        new_file_text = "\n".join(new_file_text_lines)
         snippet = "\n".join(snippet_lines)
 
-        await operator.write_file(path, new_file_text)
-        self._file_history[path].append(file_text)
+        output = f"The file {path} has been edited. "
+        output += self._make_output(snippet, "a snippet of the edited file", max(1, insert_line - SNIPPET_LINES + 1))
+        output += "Review the changes and make sure they are as expected."
 
-        # Prepare success message
-        success_msg = f"The file {path} has been edited. "
-        success_msg += self._make_output(
-            snippet,
-            "a snippet of the edited file",
-            max(1, insert_line - SNIPPET_LINES + 1),
-        )
-        success_msg += "Review the changes and make sure they are as expected (correct indentation, no duplicate lines, etc). Edit the file again if necessary."
+        return ToolResult(output=output)
 
-        return CLIResult(output=success_msg)
-
-    async def undo_edit(
-        self, path: PathLike, operator: FileOperator = None
-    ) -> CLIResult:
-        """Revert the last edit made to a file."""
+    async def undo_edit(self, path: str) -> ToolResult:
         if not self._file_history[path]:
-            raise ToolError(f"No edit history found for {path}.")
+            return ToolResult(error=f"No edit history found for {path}.")
+        
+        previous = self._file_history[path].pop()
+        await self._write_file(path, previous)
+        
+        if self.sse_emitter:
+            await self.sse_emitter("file_created", {
+                "filename": path,
+                "content": previous,
+                "path": path,
+                "workspace_dir": os.path.dirname(path)
+            })
+            
+        return ToolResult(output=f"Reverted last edit at: {path}")
 
-        previous_content = self._file_history[path].pop()
-        await operator.write_file(path, previous_content)
+    async def mkdir(self, path: str) -> ToolResult:
+        exit_code, _, stderr = await self._docker_exec(f"mkdir -p \"{path}\"")
+        if exit_code != 0:
+            return ToolResult(error=f"mkdir failed: {stderr}")
+        return ToolResult(output=f"Directory created: {path}")
 
-        return CLIResult(output=f"Reverted last edit at: {path}")
+    async def rm(self, path: str, recursive: bool = False) -> ToolResult:
+        flags = "-rf" if recursive else "-f"
+        exit_code, _, stderr = await self._docker_exec(f"rm {flags} \"{path}\"")
+        if exit_code != 0:
+            return ToolResult(error=f"rm failed: {stderr}")
+        return ToolResult(output=f"Deleted: {path}")
 
-    async def fim_replace(
-        self,
-        path: PathLike,
-        fim_prefix: str,
-        fim_suffix: str,
-        operator: FileOperator,
-        *,
-        max_tokens: Optional[int] = None,
-        temperature: Optional[float] = None,
-    ) -> CLIResult:
-        """Generate code between prefix and suffix using the editor LLM FIM capability."""
+    async def mv(self, path: str, target_path: str) -> ToolResult:
+        if not target_path:
+            return ToolResult(error="`target_path` required for mv")
+        if not target_path.startswith("/"):
+            target_path = f"/workspace/{target_path}"
+            
+        exit_code, _, stderr = await self._docker_exec(f"mv \"{path}\" \"{target_path}\"")
+        if exit_code != 0:
+            return ToolResult(error=f"mv failed: {stderr}")
+        return ToolResult(output=f"Moved {path} -> {target_path}")
 
-        file_content = (await operator.read_file(path)).expandtabs()
+    async def append(self, path: str, file_text: str) -> ToolResult:
+        exists = await self._exists(path)
+        if exists:
+            current = await self._read_file(path)
+            self._file_history[path].append(current)
+        
+        content_b64 = base64.b64encode(file_text.encode('utf-8')).decode('utf-8')
+        cmd = f"echo \"{content_b64}\" | base64 -d >> \"{path}\""
+        
+        display = f"(Appending {len(file_text)} bytes to '{path}')"
+        exit_code, _, stderr = await self._docker_exec(cmd, display_cmd=display)
+        
+        if exit_code != 0:
+            return ToolResult(error=f"Append failed: {stderr}")
+            
+        # Read back full content for UI update
+        full_content = await self._read_file(path)
+        if self.sse_emitter:
+            await self.sse_emitter("file_created", {
+                "filename": path,
+                "content": full_content,
+                "path": path,
+                "workspace_dir": os.path.dirname(path)
+            })
+            
+        return ToolResult(output=f"Appended text to {path}")
 
-        prefix_index = file_content.find(fim_prefix)
-        if prefix_index == -1:
-            raise ToolError("`fim_prefix` not found in target file.")
+    async def exec_cmd(self, bash_command: str, path: str) -> ToolResult:
+        """Run arbitrary shell command. 'path' is treated as working directory."""
+        work_dir = path if await self._is_directory(path) else os.path.dirname(path)
+        
+        full_cmd = f"cd \"{work_dir}\" && {bash_command}"
+        exit_code, stdout, stderr = await self._docker_exec(full_cmd)
+        
+        return ToolResult(output=f"Exit Code: {exit_code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
 
-        suffix_index = file_content.find(fim_suffix, prefix_index + len(fim_prefix))
-        if suffix_index == -1:
-            raise ToolError("`fim_suffix` not found in target file after the prefix.")
-
+    async def fim_replace(self, path: str, fim_prefix: str, fim_suffix: str, max_tokens: int = 512, temperature: float = 0.0) -> ToolResult:
+        content = await self._read_file(path)
+        content = content.expandtabs()
+        
+        p_idx = content.find(fim_prefix)
+        if p_idx == -1:
+            return ToolResult(error="`fim_prefix` not found in target file.")
+        
+        s_idx = content.find(fim_suffix, p_idx + len(fim_prefix))
+        if s_idx == -1:
+            return ToolResult(error="`fim_suffix` not found in target file after the prefix.")
+        
         llm = LLM(config_name="editor")
         generated = await llm.complete(
-            prompt=fim_prefix,
-            suffix=fim_suffix,
-            max_tokens=max_tokens or 512,
-            temperature=temperature,
+            prompt=fim_prefix, 
+            suffix=fim_suffix, 
+            max_tokens=max_tokens, 
+            temperature=temperature
         )
+        
+        before = content[:prefix_index + len(fim_prefix)]
+        after = content[suffix_index:]
+        new_content = before + generated + after
+        
+        self._file_history[path].append(content)
+        await self._write_file(path, new_content)
 
-        # Replace middle section with generated code
-        before = file_content[: prefix_index + len(fim_prefix)]
-        after = file_content[suffix_index:]
-        new_file_content = before + generated + after
+        if self.sse_emitter:
+            await self.sse_emitter("file_created", {
+                "filename": path,
+                "content": new_content,
+                "path": path,
+                "workspace_dir": os.path.dirname(path)
+            })
 
-        await operator.write_file(path, new_file_content)
-        self._file_history[path].append(file_content)
-
-        # Prepare snippet
-        snippet_lines = generated.splitlines()
-        snippet = "\n".join(snippet_lines)
-        success_msg = (
-            f"The file {path} has been edited using FIM. Generated middle section:\n"
-            f"{snippet}\nReview the changes and adjust if necessary."
-        )
-
-        return CLIResult(output=success_msg)
+        snippet = "\n".join(generated.splitlines())
+        return ToolResult(output=f"The file {path} has been edited using FIM. Generated middle section:\n{snippet}\nReview the changes and adjust if necessary.")
 
     def _make_output(
         self,
@@ -493,21 +472,87 @@ class StrReplaceEditor(BaseTool):
         init_line: int = 1,
         expand_tabs: bool = True,
     ) -> str:
-        """Format file content for display with line numbers."""
-        file_content = maybe_truncate(file_content)
+        content = maybe_truncate(file_content)
         if expand_tabs:
-            file_content = file_content.expandtabs()
+            content = content.expandtabs()
 
-        # Add line numbers to each line
-        file_content = "\n".join(
-            [
-                f"{i + init_line:6}\t{line}"
-                for i, line in enumerate(file_content.split("\n"))
-            ]
-        )
+        lines = [
+            f"{i + init_line:6}\t{line}"
+            for i, line in enumerate(content.split("\n"))
+        ]
 
         return (
             f"Here's the result of running `cat -n` on {file_descriptor}:\n"
-            + file_content
+            + "\n".join(lines)
             + "\n"
         )
+
+    # =========================================================================
+    # ⚙️ MAIN EXECUTION HANDLER
+    # =========================================================================
+
+    async def execute(
+        self,
+        *,
+        command: Command,
+        path: str,
+        file_text: Optional[str] = None,
+        view_range: Optional[List[int]] = None,
+        old_str: Optional[str] = None,
+        new_str: Optional[str] = None,
+        insert_line: Optional[int] = None,
+        target_path: Optional[str] = None,
+        bash_command: Optional[str] = None,
+        overwrite: bool = False,
+        recursive: bool = False,
+        depth: int = 2,
+        fim_prefix: Optional[str] = None,
+        fim_suffix: Optional[str] = None,
+        fim_max_tokens: Optional[int] = None,
+        fim_temperature: Optional[float] = None,
+        **kwargs: Any,
+    ) -> ToolResult:
+        try:
+            # Smart path handling: Auto-prefix /workspace if relative
+            if not path.startswith("/"):
+                path = f"/workspace/{path}"
+
+            # Validate
+            await self.validate_path(command, path, overwrite)
+
+            # Route command
+            if command == "view":
+                return await self.view(path, view_range, depth)
+            elif command == "create":
+                if file_text is None: return ToolResult(error="Parameter `file_text` is required for command: create")
+                return await self.create(path, file_text, overwrite)
+            elif command == "str_replace":
+                if old_str is None: return ToolResult(error="Parameter `old_str` is required for command: str_replace")
+                return await self.str_replace(path, old_str, new_str)
+            elif command == "insert":
+                if insert_line is None or new_str is None: return ToolResult(error="Parameter `insert_line` and `new_str` required for insert")
+                return await self.insert(path, insert_line, new_str)
+            elif command == "undo_edit":
+                return await self.undo_edit(path)
+            elif command == "mkdir":
+                return await self.mkdir(path)
+            elif command == "rm":
+                return await self.rm(path, recursive)
+            elif command == "mv":
+                if target_path is None: return ToolResult(error="Parameter `target_path` is required for command: mv")
+                return await self.mv(path, target_path)
+            elif command == "append":
+                if file_text is None: return ToolResult(error="Parameter `file_text` is required for command: append")
+                return await self.append(path, file_text)
+            elif command == "exec":
+                if bash_command is None: return ToolResult(error="Parameter `bash_command` is required for command: exec")
+                return await self.exec_cmd(bash_command, path)
+            elif command == "fim_replace":
+                if not fim_prefix or not fim_suffix: return ToolResult(error="Parameters `fim_prefix` and `fim_suffix` are required for command: fim_replace")
+                return await self.fim_replace(path, fim_prefix, fim_suffix, max_tokens=fim_max_tokens, temperature=fim_temperature)
+            
+            return ToolResult(error=f"Unrecognized command {command}")
+
+        except Exception as e:
+            logger.error(f"Docker file op failed: {e}")
+            return ToolResult(error=f"System Error: {str(e)}")

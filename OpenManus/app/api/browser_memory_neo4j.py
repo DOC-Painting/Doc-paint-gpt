@@ -7,6 +7,8 @@ from datetime import datetime
 import json
 import uuid
 
+from fastapi import APIRouter, HTTPException
+
 try:
     from neo4j import AsyncGraphDatabase
 except ImportError:
@@ -480,3 +482,32 @@ def get_memory_graph(
     if _memory_graph is None:
         _memory_graph = BrowserMemoryGraph(neo4j_uri, neo4j_user, neo4j_password)
     return _memory_graph
+
+
+router = APIRouter(prefix="/browser-memory", tags=["browser-memory"])
+
+
+@router.get("/health")
+async def browser_memory_health() -> Dict[str, Any]:
+    """Report whether Neo4j-backed browser memory is currently available."""
+    memory_graph = get_memory_graph()
+    return {"neo4j_enabled": memory_graph.enabled}
+
+
+@router.get("/sessions/{user_name}")
+async def list_chat_sessions(user_name: str, limit_per_bucket: int = 10) -> Dict[str, Any]:
+    """Return grouped chat sessions for a given user."""
+    memory_graph = get_memory_graph()
+
+    if not memory_graph.enabled:
+        raise HTTPException(status_code=503, detail="Neo4j browser memory is disabled")
+
+    buckets = await memory_graph.get_chat_sessions_by_timeframe(
+        user_name=user_name,
+        limit_per_bucket=limit_per_bucket,
+    )
+
+    return {
+        "user": user_name,
+        "buckets": buckets,
+    }

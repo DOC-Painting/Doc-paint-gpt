@@ -43,11 +43,18 @@ if config.sandbox.use_sandbox:
 else:
     logger.info("Sandbox disabled - skipping Daytona initialization")
 
-# Only create Daytona client if sandbox is enabled
+# Only create Daytona client if sandbox is enabled AND an API key is present
 daytona = None
-if config.sandbox.use_sandbox and daytona_config:
-    daytona = Daytona(daytona_config)
-    logger.info("Daytona client initialized")
+if config.sandbox.use_sandbox and daytona_config and getattr(daytona_config, "api_key", None):
+    try:
+        daytona = Daytona(daytona_config)
+        logger.info("Daytona client initialized")
+    except Exception as e:
+        # Do not crash startup if Daytona is unavailable or misconfigured
+        logger.warning(f"Daytona client initialization failed; running without Daytona: {e}")
+        daytona = None
+else:
+    logger.info("Daytona client not initialized (sandbox disabled or no Daytona API key)")
 
 
 async def get_or_start_sandbox(sandbox_id: str):

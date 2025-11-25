@@ -374,12 +374,12 @@ _TOOL_CATALOG: List[ToolEntry] = [
         }
     },
 
-    # === CRAWL4AI WEB CRAWLING ===
+    # === CRAWL4AI WEB EXTRACTION ===
     {
         "uuid": str(uuid.uuid4()),
         "name": "crawl4ai",
         "module": "web_crawler",
-        "description": "Advanced web crawling and content extraction tool using Crawl4AI. Efficiently extracts structured data from websites and handles dynamic content loading.",
+        "description": "Web extraction tool for extracting content from the DOM and converting it to markdown format. Use this tool to extract text, links, and structured content from web pages after they've been loaded. Works by parsing the DOM and converting HTML to clean markdown.",
         "proxy_ids": ["web_crawler", "crawl", "data_extraction"],
         "parameters": {
             "type": "object",
@@ -418,32 +418,98 @@ _TOOL_CATALOG: List[ToolEntry] = [
         "uuid": str(uuid.uuid4()),
         "name": "planning",
         "module": "planning",
-        "description": "Planning and orchestration tool for breaking down complex tasks into manageable steps. Helps coordinate multi-step workflows and task execution.",
-        "proxy_ids": ["planning", "orchestration", "workflow"],
+        "description": "A planning tool that allows the agent to create and manage plans for solving complex tasks. Supports creating, updating, listing, and tracking plan steps.",
+        "proxy_ids": ["planning", "orchestration", "workflow", "todo"],
         "parameters": {
             "type": "object",
             "properties": {
-                "task": {
+                "command": {
                     "type": "string",
-                    "description": "The task or goal to plan for"
+                    "enum": ["create", "update", "list", "get", "set_active", "mark_step", "delete"],
+                    "description": "The command to execute."
+                },
+                "plan_id": {
+                    "type": "string",
+                    "description": "Unique identifier for the plan."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Title for the plan."
                 },
                 "steps": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "List of steps to execute"
+                    "description": "List of plan steps."
                 },
-                "context": {
-                    "type": "object",
-                    "description": "Additional context for planning"
+                "step_index": {
+                    "type": "integer",
+                    "description": "Index of the step to update (0-based)."
+                },
+                "step_status": {
+                    "type": "string",
+                    "enum": ["not_started", "in_progress", "completed", "blocked"],
+                    "description": "Status to set for a step."
+                },
+                "step_notes": {
+                    "type": "string",
+                    "description": "Additional notes for a step."
                 }
             },
-            "required": ["task"]
+            "required": ["command"]
         },
         "example": {
             "tool_name": "planning",
             "params": {
-                "task": "Build a web application",
-                "steps": ["Design", "Code", "Test", "Deploy"]
+                "command": "create",
+                "plan_id": "plan_001",
+                "title": "Development Plan",
+                "steps": ["Setup", "Develop", "Test"]
+            }
+        }
+    },
+
+    # === STRATEGIC PLANNING TOOL ===
+    {
+        "uuid": str(uuid.uuid4()),
+        "name": "planning_tool",
+        "module": "planning",
+        "description": "Research planning and strategy management tool. Provides capabilities for research plan generation, task decomposition, strategy optimization, and progress tracking.",
+        "proxy_ids": ["planning", "strategy", "research_plan"],
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["create_plan", "update_plan", "validate_progress", "optimize_strategy"],
+                    "description": "The planning action to perform"
+                },
+                "task_description": {
+                    "type": "string",
+                    "description": "Description of the research task"
+                },
+                "research_type": {
+                    "type": "string",
+                    "enum": ["web", "data", "code", "visual", "comprehensive"],
+                    "description": "Type of research to conduct"
+                },
+                "current_plan": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Existing plan to update or build upon"
+                },
+                "progress_context": {
+                    "type": "object",
+                    "description": "Current progress and context information"
+                }
+            },
+            "required": ["action"]
+        },
+        "example": {
+            "tool_name": "planning_tool",
+            "params": {
+                "action": "create_plan",
+                "task_description": "Research the latest advancements in quantum computing",
+                "research_type": "comprehensive"
             }
         }
     },
@@ -587,6 +653,77 @@ _TOOL_CATALOG: List[ToolEntry] = [
                 "tool_type": "visualization"
             }
         }
+    },
+
+    # === EXPORT PROJECT ===
+    {
+        "uuid": str(uuid.uuid4()),
+        "name": "export_project",
+        "module": "project",
+        "description": "Zips the current project workspace and prepares it for download. Use this ONLY after the project is built and tested successfully. This is the FINAL step - call this to deliver the completed project to the user.",
+        "proxy_ids": ["export", "project", "download", "zip"],
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "source_path": {
+                    "type": "string",
+                    "description": "The directory path to zip (e.g., /workspace/session_123/my-app)",
+                },
+                "output_filename": {
+                    "type": "string",
+                    "description": "Desired name for the zip file (e.g., task-manager-v1)",
+                }
+            },
+            "required": ["source_path"],
+        },
+        "example": {
+            "tool_name": "export_project",
+            "params": {
+                "source_path": "/workspace/my-app",
+                "output_filename": "my-app-v1"
+            }
+        }
+    },
+
+    # === YOUTUBE TRANSCRIPT ===
+    {
+        "uuid": str(uuid.uuid4()),
+        "name": "youtube_transcript",
+        "module": "media",
+        "description": "Extract transcripts from YouTube videos. Can extract from current browser page, specific URL, or video ID. Returns full transcript with timestamps.",
+        "proxy_ids": ["youtube", "transcript", "video", "subtitles"],
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "youtube_url": {
+                    "type": "string",
+                    "description": "(Optional) Full YouTube URL. If not provided, will extract from current browser page.",
+                },
+                "video_id": {
+                    "type": "string",
+                    "description": "(Optional) YouTube video ID. If not provided, will extract from URL or browser.",
+                },
+                "language": {
+                    "type": "string",
+                    "description": "(Optional) Preferred transcript language code (default: 'en')",
+                    "default": "en",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["full", "summary", "timestamps"],
+                    "description": "(Optional) Output format: 'full', 'summary', 'timestamps'. Default: 'summary'",
+                    "default": "summary",
+                },
+            },
+            "required": [],
+        },
+        "example": {
+            "tool_name": "youtube_transcript",
+            "params": {
+                "youtube_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "format": "summary"
+            }
+        }
     }
 ]
 
@@ -653,9 +790,22 @@ def get_tools_by_module(module: str) -> List[ToolEntry]:
 
 
 def search_tools_by_description(query: str, limit: int = 10) -> List[ToolEntry]:
-    """Simple text search in tool descriptions (placeholder for Qdrant semantic search)."""
-    # This is a basic text search implementation
-    # In production, this would use Qdrant vector search with embeddings
+    """
+    Search tools by description using Qdrant semantic search if available,
+    falling back to simple text search.
+    """
+    # Try Qdrant semantic search first
+    try:
+        from app.memory.tool_indexer import search_tools_in_qdrant
+        qdrant_results = search_tools_in_qdrant(query, limit)
+        if qdrant_results:
+            return [_clone(t) for t in qdrant_results]
+    except Exception as e:
+        # Log error but continue to fallback
+        # We don't have logger here, but could print or ignore
+        pass
+
+    # Fallback to basic text search
     query_lower = query.lower()
     results = []
     
@@ -1070,6 +1220,8 @@ def get_all_tools() -> List[ToolEntry]:
     all_tools = []
     all_tools.extend(_TOOL_CATALOG)  # Your existing tools
     all_tools.extend(get_browser_use_tools())  # Browser-use tools
+    all_tools.extend(get_youtube_tools())  # YouTube transcript tools
+    all_tools.extend(get_export_tools())  # Project export tools
     return [_clone(tool) for tool in all_tools]
 
 
@@ -1087,3 +1239,82 @@ def find_browser_tools_for_query(query: str) -> List[ToolEntry]:
             results.append(tool)
     
     return results[:5]  # Return top 5 matches
+
+
+def get_youtube_tools() -> List[ToolEntry]:
+    youtube_tools = [
+        {
+            "uuid": str(uuid.uuid4()),
+            "name": "youtube_transcript",
+            "module": "youtube",
+            "description": "Extract transcripts from YouTube videos. Can use the current browser page, a specific YouTube URL, or a direct video ID, and returns full, summary, or timestamped transcript text for analysis.",
+            "proxy_ids": ["youtube", "video", "transcript", "research"],
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "youtube_url": {
+                        "type": "string",
+                        "description": "(Optional) Full YouTube URL, e.g. https://www.youtube.com/watch?v=dQw4w9WgXcQ. If not provided, the current browser page URL may be used."
+                    },
+                    "video_id": {
+                        "type": "string",
+                        "description": "(Optional) YouTube video ID (e.g. dQw4w9WgXcQ). Used if URL or browser context is not available."
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "(Optional) Preferred transcript language code.",
+                        "default": "en"
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["full", "summary", "timestamps"],
+                        "description": "(Optional) Output format: 'full' (all text), 'summary' (first segments), or 'timestamps' (with timing).",
+                        "default": "summary"
+                    }
+                },
+                "required": [],
+            },
+            "example": {
+                "tool_name": "youtube_transcript",
+                "params": {
+                    "youtube_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "format": "summary"
+                }
+            }
+        }
+    ]
+    return [_clone(tool) for tool in youtube_tools]
+
+
+def get_export_tools() -> List[ToolEntry]:
+    export_tools = [
+        {
+            "uuid": str(uuid.uuid4()),
+            "name": "export_project",
+            "module": "export",
+            "description": "Zip a completed project workspace and prepare it for download. Intended as the final delivery step once the build is complete and tested.",
+            "proxy_ids": ["export", "archive", "delivery", "project"],
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source_path": {
+                        "type": "string",
+                        "description": "Directory path to zip (e.g., /workspace/session_123/my-app). Must exist and be a directory.",
+                    },
+                    "output_filename": {
+                        "type": "string",
+                        "description": "Desired base name for the zip file (without .zip extension).",
+                    },
+                },
+                "required": ["source_path"],
+            },
+            "example": {
+                "tool_name": "export_project",
+                "params": {
+                    "source_path": "/workspace/session_123/my-app",
+                    "output_filename": "my-app-v1",
+                },
+            },
+        }
+    ]
+    return [_clone(tool) for tool in export_tools]

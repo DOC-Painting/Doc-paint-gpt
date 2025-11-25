@@ -25,7 +25,7 @@ import json
 import time
 import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Any, Union, Tuple
+from typing import Dict, List, Optional, Any, Union, Tuple, ClassVar
 from datetime import datetime, timedelta
 from enum import Enum
 import tempfile
@@ -50,6 +50,7 @@ from app.browser_service import get_browser_service
 from app.screenshot_manager import get_screenshot_manager
 from app.agent.sequential_thinking_integration import get_sequential_thinking, think_complex_research
 from app.llm import LLM
+from app.agent.analyst_core import run_internal_review
 
 
 class AgentPhase(Enum):
@@ -188,8 +189,8 @@ class ManusEnhancedResearchAgent(ToolCallAgent):
     execution_log: List[Dict[str, Any]] = Field(default_factory=list)
     
     # Integration components
-    browser_service = None
-    screenshot_manager = None
+    browser_service: ClassVar[Optional[Any]] = None
+    screenshot_manager: ClassVar[Optional[Any]] = None
     
     # Learning and memory
     session_patterns: Dict[str, Any] = Field(default_factory=dict)
@@ -322,14 +323,71 @@ class ManusEnhancedResearchAgent(ToolCallAgent):
         start_time = time.time()
         
         try:
-            # Use reasoning LLM for goal analysis (Claude-style)
+            internal_review_result = None
+            evidence_count = 0
+            has_sufficient_knowledge = False
+            try:
+                internal_review_result = await run_internal_review(
+                    goal,
+                    session_id=self.agent_context.session_id if self.agent_context else None,
+                )
+
+                evidence_count = internal_review_result.stats.get(
+                    "evidence_count", len(internal_review_result.evidence_used)
+                )
+                has_sufficient_knowledge = evidence_count >= 3
+
+                if self.agent_context:
+                    self.agent_context.context_data["internal_review"] = {
+                        "summary": internal_review_result.final_answer,
+                        "evidence_count": evidence_count,
+                        "is_sufficient": has_sufficient_knowledge,
+                        "stats": internal_review_result.stats,
+                    }
+
+                logger.info(
+                    "🧠 Internal review completed for goal analysis (evidence_count=%d, is_sufficient=%s)",
+                    evidence_count,
+                    has_sufficient_knowledge,
+                )
+            except Exception as e:
+                logger.warning(f"⚠️ Internal review failed in Manus agent: {e}")
+
+            internal_review_snippet = ""
+            if internal_review_result is not None:
+                snippet = internal_review_result.final_answer or ""
+                if len(snippet) > 2000:
+                    snippet = snippet[:2000] + "..."
+                internal_review_snippet = (
+                    "---\n"
+                    "INTERNAL REVIEW SUMMARY (from existing internal evidence):\n"
+                    f"{snippet}\n"
+                    "---\n"
+                    "INTERNAL REVIEW ANALYSIS:\n"
+                    f"I have found {evidence_count} relevant pieces of internal evidence.\n"
+                    f"My assessment is that this knowledge IS SUFFICIENT: {has_sufficient_knowledge}\n\n"
+                )
+
+            # Use reasoning LLM for goal analysis (Claude-style), grounded in internal review
             analysis_prompt = f"""
             You are analyzing a user goal for an autonomous AI agent system called Manus.
-            
+
             GOAL: {goal}
-            
+
+            {internal_review_snippet}
+
+            Based on the goal AND the Internal Review Analysis:
+
+            - If 'IS SUFFICIENT' is True, your analysis MUST treat this as primarily an internal-synthesis task.
+              - Your "required_capabilities" MUST NOT include browser or web_search tools.
+              - Your "recommended_approach" MUST focus on synthesizing internal knowledge only.
+
+            - If 'IS SUFFICIENT' is False, your analysis MUST treat this as a gap-filling task.
+              - Your "required_capabilities" MUST include browser/web_search tools.
+              - Your "recommended_approach" MUST focus on using external tools to fill the gaps.
+
             Provide a comprehensive analysis for Manus autonomous execution:
-            
+
             1. **Task Classification**: What type of task is this?
             2. **Complexity Assessment**: Rate complexity 1-10 (1=simple, 10=very complex)
             3. **Required Capabilities**: What tools/approaches are needed?
@@ -337,7 +395,7 @@ class ManusEnhancedResearchAgent(ToolCallAgent):
             5. **Success Criteria**: How will we know it's successful?
             6. **Resource Requirements**: What resources are needed?
             7. **Estimated Steps**: Rough number of execution steps
-            
+
             Return JSON with keys: task_type, complexity_score, required_capabilities, challenges, success_criteria, resources, estimated_steps, recommended_approach
             """
             

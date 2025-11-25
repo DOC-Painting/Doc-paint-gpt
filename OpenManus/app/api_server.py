@@ -13,6 +13,7 @@ THIS IS THE FULLY CORRECTED ARCHITECTURE:
 import asyncio
 import json
 import sys
+import socket
 import os
 import io
 import tarfile  # Added for writing files to Docker
@@ -20,12 +21,17 @@ import uuid
 from pathlib import Path
 from typing import AsyncGenerator
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, HTTPException, Request
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
 from loguru import logger
 import docker
+
+# Import our new service
+from app.services.terminal_service import get_terminal_service
+
 
 # Import OpenManus components
 # from app.agent.mcp import MCPAgent # No longer needed, using shared terminal
@@ -34,7 +40,7 @@ from app.logger import logger as app_logger
 from app.browser_service import get_browser_service
 
 # Add MetaGPT to path
-project_root = Path(__file__).parent.parent.parent
+project_root = Path(__file__).parent.parent  # OpenManus directory
 sys.path.insert(0, str(project_root))
 
 from app.telemetry.trace import (
@@ -56,6 +62,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Mount exports directory for project downloads
+from pathlib import Path
+exports_dir = Path("exports")
+exports_dir.mkdir(exist_ok=True)
+app.mount("/exports", StaticFiles(directory="exports"), name="exports")
+
 # Include browser proxy router
 from app.api.browser_proxy import router as browser_proxy_router
 app.include_router(browser_proxy_router, prefix="/api", tags=["browser"])
@@ -67,6 +79,10 @@ app.include_router(chat_router, prefix="/api", tags=["chat"])
 # Include research chat router
 from app.api.research_chat import router as research_chat_router
 app.include_router(research_chat_router, prefix="/api", tags=["research"])
+
+# Include research with analyst router (Loop 1: Research → Data Analyst → Spec Generation)
+from app.api.research_with_analyst import router as research_analyst_router
+app.include_router(research_analyst_router, tags=["research-analyst"])
 
 # Include Manus streaming chat router
 from app.api.manus_streaming_chat import router as manus_streaming_router
@@ -103,9 +119,81 @@ app.include_router(browser_state_router, prefix="/api", tags=["proxy"])
 from app.api.discovery_research_api import router as discovery_research_router
 app.include_router(discovery_research_router, prefix="/api", tags=["discovery"])
 
+# Include spec execution router (Loop 2: Build with MetaGPT)
+from app.api.spec_execution_api import router as spec_execution_router
+app.include_router(spec_execution_router, tags=["spec-execution"])
+
 # Include Graphiti router
 from app.api.graphiti_api import router as graphiti_router
 app.include_router(graphiti_router, prefix="/api/graphiti", tags=["graphiti"])
+
+# Include browser state router
+from app.api.browser_state import router as browser_state_router
+app.include_router(browser_state_router, prefix="/api", tags=["browser"])
+
+# Include session API router
+from app.api.session_api import router as session_api_router
+app.include_router(session_api_router, prefix="/api", tags=["session"])
+
+# Include browser memory Neo4j router
+from app.api.browser_memory_neo4j import router as browser_memory_router
+app.include_router(browser_memory_router, prefix="/api", tags=["memory"])
+
+# Include tool catalog API router
+from app.api.tool_catalog_api import router as tool_catalog_router
+app.include_router(tool_catalog_router, prefix="/api", tags=["tools"])
+
+
+# Initialize Service
+terminal_service = get_terminal_service()
+
+@app.on_event("startup")
+async def startup_event():
+    """Initialize services on startup"""
+    from app.api.session_api import initialize_existing_sessions
+    await initialize_existing_sessions()
+    logger.info("✅ Session API initialized")
+    # Connect to the docker container on startup
+    await terminal_service.connect_to_container()
+    
+    # Start the read loop to pipe Docker output -> WebSockets
+    asyncio.create_task(pipe_docker_output())
+
+async def pipe_docker_output():
+    """Reads from Docker socket and broadcasts to UI"""
+    if not terminal_service.global_terminal_socket:
+        return
+
+    logger.info("🔄 Starting Docker → Terminal broadcast loop")
+    
+    try:
+        # The docker socket is a raw socket
+        docker_socket = terminal_service.global_terminal_socket._sock
+        
+        while True:
+            try:
+                # Read raw bytes from the container's TTY
+                # We use a loop with timeout handling to keep the pipe alive
+                data = await asyncio.to_thread(docker_socket.recv, 4096)
+                if not data:
+                    break
+                
+                # Broadcast raw data (terminal codes included) to frontend
+                try:
+                    decoded = data.decode('utf-8', errors='replace')
+                    await terminal_service.broadcast(decoded)
+                except Exception as e:
+                    logger.error(f"Broadcast error: {e}")
+            
+            except Exception as e:
+                # Handle socket timeout (common with docker-py sockets)
+                if "timed out" in str(e):
+                    continue
+                raise e
+                
+    except Exception as e:
+        logger.error(f"Docker pipe error: {e}")
+
 
 
 @app.middleware("http")
@@ -139,16 +227,20 @@ pause_event = asyncio.Event()
 pause_event.set()  # Start in un-paused state
 
 # Terminal WebSocket Management - Support multiple connections
-active_terminal_sockets = set()  # Set of active WebSocket connections
-global_terminal_container = None  # Shared container for agent and user
-terminal_health_monitor_task = None
-terminal_socket_lock = asyncio.Lock()
+# active_terminal_sockets = set()  # Set of active WebSocket connections
+# global_terminal_container = None  # Shared container for agent and user
+# global_terminal_socket = None  # Socket to the bash exec session
+# terminal_health_monitor_task = None
+# terminal_socket_lock = asyncio.Lock()
+# terminal_command_lock = asyncio.Lock()  # Prevent concurrent writes to terminal
+
 
 
 def _run_command_in_container(container, command: str):
     """
     Blocking helper that executes a command in the container and gathers output.
     Intended to run inside a thread via asyncio.to_thread/run_in_executor.
+    NOTE: This is now DEPRECATED - use run_in_shared_terminal() instead for shared state!
     """
     exec_result = container.exec_run(
         cmd=f"/bin/bash -c \"{command}\"",
@@ -156,7 +248,7 @@ def _run_command_in_container(container, command: str):
         stderr=True,
         stream=True,
         tty=False,
-        workdir="/app"
+        workdir="/workspace"  # Changed from /app to /workspace for persistence
     )
     chunks = []
     for chunk in exec_result.output:
@@ -182,171 +274,42 @@ def _write_file_archive(container, full_path: str, content: str):
 
 # --- Terminal Health Monitoring ---
 
-async def monitor_terminal_health():
-    """Background task to monitor terminal connections and clean up dead sockets."""
-    logger.info("🔍 Starting terminal health monitor...")
-    
-    while True:
-        try:
-            await asyncio.sleep(30)  # Check every 30 seconds
-            
-            # Remove dead WebSocket connections
-            dead_sockets = set()
-            for socket in active_terminal_sockets:
-                if socket.client_state.name in ['DISCONNECTED', 'CONNECTING']:
-                    dead_sockets.add(socket)
-            
-            if dead_sockets:
-                logger.info(f"🧹 Cleaning up {len(dead_sockets)} dead terminal sockets")
-                active_terminal_sockets.difference_update(dead_sockets)
-                
-                # If no more sockets, also clean up the container
-                if not active_terminal_sockets and global_terminal_container:
-                    logger.info("📦 No more active terminal sockets, cleaning up container")
-                    await cleanup_terminal_container()
-            
-        except Exception as e:
-            logger.error(f"❌ Error in terminal health monitor: {e}")
-            await asyncio.sleep(5)
-
-async def cleanup_terminal_container():
-    """Clean up the global terminal container."""
-    global global_terminal_container
-    
-    if global_terminal_container:
-        try:
-            logger.info(f"🧹 Stopping terminal container: {global_terminal_container.id}")
-            global_terminal_container.stop()
-            global_terminal_container.remove()
-        except Exception as e:
-            logger.warning(f"Error cleaning up terminal container: {e}")
-        finally:
-            global_terminal_container = None
-
-async def broadcast_to_terminal_sockets(message: str):
-    """Broadcast a message to all connected terminal WebSocket clients."""
-    if not active_terminal_sockets:
-        logger.debug("📡 No active terminal sockets to broadcast to")
-        return
-    
-    dead_sockets = set()
-    for socket in active_terminal_sockets:
-        try:
-            if socket.client_state.name == 'CONNECTED':
-                await socket.send_text(message)
-            else:
-                dead_sockets.add(socket)
-        except Exception as e:
-            logger.warning(f"❌ Failed to send to terminal socket: {e}")
-            dead_sockets.add(socket)
-    
-    # Clean up dead sockets
-    if dead_sockets:
-        active_terminal_sockets.difference_update(dead_sockets)
+# --- Terminal Health Monitoring ---
+# Removed: Handled by TerminalService
 
 # --- Terminal WebSocket Helpers ---
+# Removed: Handled by TerminalService
 
-async def pipe_docker_to_ws(docker_socket, socket_id: str):
-    """Coroutine to read from Docker and broadcast to all terminal WebSockets."""
-    logger.info(f"🔄 Starting Docker → Terminal broadcast for {socket_id}...")
-    bytes_transferred = 0
-    chunks_transferred = 0
-    
-    try:
-        while True:
-            data = await asyncio.to_thread(docker_socket._sock.recv, 1024)
-            if not data:
-                logger.info("📭 Docker socket closed (no more data)")
-                break
-            
-            bytes_transferred += len(data)
-            chunks_transferred += 1
-            decoded_data = data.decode('utf-8', errors='replace')
-            logger.debug(f"📦 Docker → Broadcast: {len(data)} bytes (chunk #{chunks_transferred})")
-            
-            # Broadcast to all connected terminal sockets
-            await broadcast_to_terminal_sockets(decoded_data)
-            
-    except (WebSocketDisconnect, ConnectionResetError):
-        logger.info(f"🔌 Terminal connection {socket_id} disconnected (read). Transferred {bytes_transferred} bytes in {chunks_transferred} chunks.")
-    except asyncio.CancelledError:
-        logger.info(f"⏹️ Pipe cancelled for {socket_id}. Transferred {bytes_transferred} bytes in {chunks_transferred} chunks.")
-        raise
-    except Exception as e:
-        logger.warning(f"❌ Error in docker→ws pipe for {socket_id}: {e}")
-        logger.exception("Full traceback:")
-    finally:
-        logger.info(f"🧹 Docker socket cleanup for {socket_id}. Total: {bytes_transferred} bytes, {chunks_transferred} chunks")
-        try:
-            docker_socket.close()
-        except Exception:
-            pass
 
 
 async def run_in_shared_terminal(command: str):
     """
-    Executes a command in the globally shared terminal container
-    and broadcasts its output to all connected WebSocket clients.
+    Executes a command in the globally shared interactive bash session.
+    Sends command to the SAME bash process that the user interacts with.
     """
-    global global_terminal_container
-    
-    logger.info(f"🔨 Agent running command: {command}")
-    
-    if not active_terminal_sockets or not global_terminal_container:
-        logger.warning(f"⚠️ No active terminal session. Command would be: {command}")
-        logger.warning(f"   Active sockets: {len(active_terminal_sockets)}")
-        logger.warning(f"   global_terminal_container: {global_terminal_container}")
-        return
-    
-    try:
-        # 1. Broadcast the command to all terminal clients
-        # The \r\n simulates pressing Enter
-        logger.debug(f"📤 Broadcasting command to {len(active_terminal_sockets)} sockets: $ {command}")
-        await broadcast_to_terminal_sockets(f"$ {command}\r\n")
+    await terminal_service.run_command(command)
 
-        # 2. Execute the command in the same container
-        logger.debug(f"⚙️ Executing command in container...")
-        output_chunks = await asyncio.to_thread(
-            _run_command_in_container,
-            global_terminal_container,
-            command
-        )
-        logger.debug(f"✅ Command executed, got {len(output_chunks)} output chunks")
-
-        # 3. Broadcast the output to all terminal clients
-        for idx, chunk in enumerate(output_chunks):
-            logger.debug(f"📤 Broadcasting chunk {idx+1}/{len(output_chunks)} to sockets")
-            await broadcast_to_terminal_sockets(chunk.decode('utf-8', errors='replace'))
-
-        await broadcast_to_terminal_sockets("\r\n") # Add a newline for clarity
-        logger.info(f"✅ Command completed: {command}")
-
-    except Exception as e:
-        logger.error(f"❌ Failed to run command in shared terminal: {e}")
-        logger.exception("Full traceback:")
-        try:
-            await broadcast_to_terminal_sockets(f"\r\nError executing command: {e}\r\n")
-        except:
-            pass # Socket might be dead
 
 
 async def write_file_to_container(file_path: str, content: str):
-    """Writes a file to the shared Docker container."""
-    global global_terminal_container
-    if not global_terminal_container:
-        logger.warning(f"No container to write file to: {file_path}")
+    """Writes a file to the shared Docker container in /workspace (persistent)."""
+    try:
+        container = terminal_service.client.containers.get(terminal_service.container_name)
+    except Exception as e:
+        logger.warning(f"No container to write file to: {file_path} ({e})")
         return
 
-    # All files are written inside the /app working directory
-    full_path_in_container = f"/app/{file_path}"
+    # All files are written inside /workspace (persistent Docker volume)
+    full_path_in_container = f"/workspace/{file_path}"
     
     try:
-        await asyncio.to_thread(_write_file_archive, global_terminal_container, full_path_in_container, content)
+        await asyncio.to_thread(_write_file_archive, container, full_path_in_container, content)
         logger.info(f"Successfully wrote {full_path_in_container} to container")
         
     except Exception as e:
         logger.error(f"Failed to write file to container: {e}")
         await run_in_shared_terminal(f"echo 'Error writing file: {full_path_in_container}'")
+
 
 
 # --- Agent SSE Streams ---
@@ -659,13 +622,14 @@ async def manus_build_stream(design_doc: dict) -> AsyncGenerator[str, None]:
             "content": "Build phase starting. Connecting to shared terminal..."
         })
         
-        if not global_terminal_container:
+        if not terminal_service.global_terminal_socket:
             logger.error("Build stream started but no shared terminal container exists!")
             yield json.dumps({
                 "type": "error",
                 "content": "Terminal is not connected. Please refresh and try again."
             })
             return
+
 
         # Create plan from design
         plan = []
@@ -1143,8 +1107,27 @@ async def vnc_websocket_proxy(websocket: WebSocket):
     import time
     import traceback
     
-    # Configuration
-    vnc_host = "localhost"
+    import docker
+    try:
+        client = docker.from_env()
+        container = client.containers.get("manus-sandbox")
+        vnc_host = None
+        networks = container.attrs['NetworkSettings']['Networks']
+        for net_name, net_info in networks.items():
+            if net_info.get('IPAddress'):
+                vnc_host = net_info['IPAddress']
+                break
+        
+        if vnc_host:
+            logger.info(f"🔍 Resolved VNC host from container: {vnc_host}")
+        else:
+            logger.warning("⚠️ Could not find IP address in container networks, falling back to localhost")
+            vnc_host = "localhost"
+            
+    except Exception as e:
+        logger.warning(f"⚠️ Failed to resolve container IP, falling back to localhost: {e}")
+        vnc_host = "localhost"
+
     vnc_port = 5900
     buffer_size = 65536  # 64KB
     
@@ -1590,135 +1573,83 @@ async def upload_image(file: UploadFile = File(...)):
 
 @app.websocket("/api/terminal-ws")
 async def terminal_websocket_endpoint(websocket: WebSocket):
-    """
-    WebSocket endpoint for the SHARED interactive terminal.
-    Supports multiple concurrent connections, all sharing the same Docker container.
-    """
-    global global_terminal_container, terminal_health_monitor_task
-    
-    # Add client to active sockets
     await websocket.accept()
-    client_id = f"{websocket.client.host}:{websocket.client.port}"
-    active_terminal_sockets.add(websocket)
-    
-    logger.info(f"🔌 Terminal WebSocket connected: {client_id} (Total: {len(active_terminal_sockets)})")
-    
-    # Start health monitor if not running
-    if not terminal_health_monitor_task or terminal_health_monitor_task.done():
-        terminal_health_monitor_task = asyncio.create_task(monitor_terminal_health())
-    
-    # Ensure terminal container is running
-    if not global_terminal_container:
-        async with terminal_socket_lock:
-            # Double-check after acquiring lock
-            if not global_terminal_container:
-                logger.info("🐳 Spawning Docker container (ubuntu:latest)...")
-                try:
-                    client = docker.from_env()
-                    container = client.containers.run(
-                        "ubuntu:latest",
-                        command=["/bin/bash", "-i"],  # Interactive mode
-                        stdin_open=True,
-                        tty=True,
-                        detach=True,
-                        working_dir="/app",  # Set working directory
-                        environment={
-                            "TERM": "xterm-256color",
-                            "PS1": "\\u@container:\\w$ ",  # Custom prompt
-                            "HOME": "/root"
-                        }
-                    )
-                    global_terminal_container = container
-                    logger.info(f"✅ Spawned SHARED terminal container: {container.id}")
+    terminal_service.add_socket(websocket)
+    logger.info(f"🔌 Terminal WebSocket connected")
 
-                    # Start the read pipe from container to broadcast
-                    logger.info("📡 Attaching to container socket for broadcasting...")
-                    s = container.attach_socket(params={'stdin': 1, 'stdout': 1, 'stderr': 1, 'stream': 1})
-                    logger.info("✅ Socket attached, starting broadcast pipe...")
-                    asyncio.create_task(pipe_docker_to_ws(s, container.id))
-                    
-                    # Give bash time to start and send initial commands
-                    await asyncio.sleep(0.5)
-                    logger.info("📤 Sending initial commands to trigger bash output...")
-                    s._sock.send(b'pwd\n')
-                    await asyncio.sleep(0.2)
-                    s._sock.send(b'clear\n')
-                    await asyncio.sleep(0.1)
-                    logger.info("✅ Terminal fully operational and broadcasting")
-                    
-                except Exception as e:
-                    logger.error(f"❌ Failed to spawn terminal container: {e}")
-                    await websocket.close(code=1011, reason="Failed to initialize terminal")
-                    active_terminal_sockets.discard(websocket)
-                    return
-    
-    # Welcome message for this specific client
     try:
-        welcome_msg = f"\r\n🚀 Connected to shared terminal (Client: {client_id})\r\n📡 Broadcasting terminal output to {len(active_terminal_sockets)} clients\r\n💡 Type commands and press Enter to execute\r\n🔄 All clients see the same terminal output\r\n\r\n"
-        await websocket.send_text(welcome_msg)
-    except Exception as e:
-        logger.warning(f"Failed to send welcome message: {e}")
-    
-    # Handle messages from this client
-    read_task = None
-    try:
-        # Create task to listen for this client's messages
-        async def handle_client_input():
-            nonlocal read_task
-            try:
-                while True:
-                    data_from_client = await websocket.receive_text()
-                    if not global_terminal_container:
-                        break
-                        
-                    logger.debug(f"📨 Client {client_id} sent: {data_from_client[:50]}...")
-                    
-                    # Send command to the shared terminal
-                    docker_socket = global_terminal_container.attach_socket(
-                        params={'stdin': 1, 'stdout': 1, 'stderr': 1, 'stream': 1}
-                    )
-                    await asyncio.to_thread(
-                        docker_socket._sock.send,
-                        data_from_client.encode('utf-8')
-                    )
-                    docker_socket.close()
-                    
-            except WebSocketDisconnect:
-                logger.info(f"🔌 Client {client_id} disconnected")
-            except Exception as e:
-                logger.error(f"❌ Error handling client {client_id}: {e}")
-        
-        read_task = asyncio.create_task(handle_client_input())
-        
-        # Wait for the client handler to finish (disconnect or error)
-        await read_task
-        
-    except (WebSocketDisconnect, ConnectionResetError):
-        logger.info(f"🔌 Client {client_id} disconnected")
-    except Exception as e:
-        logger.error(f"❌ Terminal WS error for {client_id}: {e}")
-    finally:
-        # Clean up this client
-        active_terminal_sockets.discard(websocket)
-        if read_task and not read_task.done():
-            read_task.cancel()
-            
-        logger.info(f"🧹 Client {client_id} removed from active sockets (Remaining: {len(active_terminal_sockets)})")
-        
-        # If no more clients, schedule container cleanup
-        if not active_terminal_sockets and global_terminal_container:
-            logger.info("📦 No more active terminal clients, scheduling container cleanup...")
-            # Use a small delay to allow for quick reconnections
-            asyncio.create_task(cleanup_terminal_container_later(30))
+        while True:
+            data = await websocket.receive_text()
+            # User typed something in the UI -> Send to Docker
+            await terminal_service.run_command(data)
+    except WebSocketDisconnect:
+        terminal_service.remove_socket(websocket)
+        logger.info("🔌 Client disconnected")
 
-async def cleanup_terminal_container_later(delay_seconds: int = 30):
-    """Cleanup terminal container after a delay, only if still no clients."""
-    await asyncio.sleep(delay_seconds)
-    if not active_terminal_sockets and global_terminal_container:
-        logger.info("🧹 Cleaning up unused terminal container")
-        await cleanup_terminal_container()
+
+
+@app.get("/api/export-workspace")
+async def export_workspace():
+    """
+    Export the workspace as a .zip file for download.
+    Excludes sensitive files like .env, .git, constitution.md, etc.
+    """
+    import zipfile
+    import tempfile
+    from pathlib import Path
+    from fastapi.responses import FileResponse
+    
+    try:
+        # Docker volume path on host
+        workspace_path = Path("/var/lib/docker/volumes/manus-workspace/_data")
+        
+        if not workspace_path.exists():
+            raise HTTPException(status_code=404, detail="Workspace not found")
+        
+        # Sensitive files to exclude
+        EXCLUDE_PATTERNS = {
+            'constitution.md',  # Contains WiFi serial
+            '.env', '.env.local', '.env.production',  # Environment variables
+            '.git',  # Git repository
+            '__pycache__', '*.pyc', '.pytest_cache',  # Python cache
+            'node_modules',  # Node dependencies
+            '.DS_Store', 'Thumbs.db',  # OS files
+        }
+        
+        # Create temporary zip file
+        temp_zip = tempfile.NamedTemporaryFile(delete=False, suffix='.zip')
+        
+        with zipfile.ZipFile(temp_zip.name, 'w', zipfile.ZIP_DEFLATED) as zipf:
+            for file_path in workspace_path.rglob('*'):
+                if file_path.is_file():
+                    # Check if file should be excluded
+                    relative_path = file_path.relative_to(workspace_path)
+                    
+                    should_exclude = False
+                    for pattern in EXCLUDE_PATTERNS:
+                        if pattern in str(relative_path) or file_path.name == pattern:
+                            should_exclude = True
+                            break
+                    
+                    if not should_exclude:
+                        zipf.write(file_path, arcname=relative_path)
+                        logger.debug(f"Added to zip: {relative_path}")
+        
+        logger.info(f"✅ Workspace exported to {temp_zip.name}")
+        
+        # Return zip file as download
+        return FileResponse(
+            path=temp_zip.name,
+            media_type='application/zip',
+            filename='workspace.zip',
+            headers={"Content-Disposition": "attachment; filename=workspace.zip"}
+        )
+        
+    except Exception as e:
+        logger.error(f"❌ Failed to export workspace: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8002)
+    uvicorn.run("app.api_server:app", host="0.0.0.0", port=8002, reload=True)

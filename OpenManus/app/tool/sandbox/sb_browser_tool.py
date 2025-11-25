@@ -8,8 +8,10 @@ from app.telemetry.trace import HEADER_NAME as TRACE_HEADER_NAME, get_current_tr
 
 from PIL import Image
 from pydantic import Field
-from browser_use import Browser, BrowserConfig
-from browser_use.browser.context import BrowserContext, BrowserContextConfig
+from browser_use import Browser
+from typing import Any
+# from browser_use.browser.context import BrowserContext, BrowserContextConfig
+
 
 from app.daytona.tool_base import (
     Sandbox,
@@ -38,7 +40,7 @@ Key capabilities include:
 
 
 # VNC URL for frontend
-VNC_WEBSOCKET_URL = "ws://localhost:6080"
+VNC_WEBSOCKET_URL = "ws://localhost:8002/api/browser/vnc-ws"
 DEVTOOLS_URL = "http://localhost:9222"
 
 
@@ -47,7 +49,8 @@ class SandboxBrowserTool(SandboxToolsBase):
     """Tool for executing tasks in Docker browser with browser-use, VNC, and vision analysis."""
     
     browser: Optional[Browser] = None
-    context: Optional[BrowserContext] = None
+    context: Optional[Any] = None
+
     _lock: asyncio.Lock = None
 
     name: str = "sandbox_browser"

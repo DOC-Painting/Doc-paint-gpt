@@ -1,4 +1,5 @@
-import { useState, useMemo } from 'react';
+              import { useState, useMemo } from 'react';
+              import SequentialThinking from './SequentialThinking';
 
 export default function BrowserEventsSidebar({
   events,
@@ -6,7 +7,8 @@ export default function BrowserEventsSidebar({
   evidenceTimeline = [],
   citationSnapshot = {},
   strategyPrompt,
-  researchWarnings = []
+  researchWarnings = [],
+  sequentialThinkingSteps = []
 }) {
   const [isExpanded, setIsExpanded] = useState(true);
   const [activeTab, setActiveTab] = useState('actions');
@@ -30,9 +32,16 @@ export default function BrowserEventsSidebar({
     const action = event.action?.toLowerCase() || '';
     const tool = event.tool?.toLowerCase() || '';
 
-    if (event.type === 'thought_rejected') {
-      return '⏭️';
+    if (event.type === 'sequential_thinking') return '💭';
+    if (event.type === 'thought_rejected') return '⏭️';
+    if (event.type === 'evidence_collected') {
+      const evidenceType = (event.evidence_type || '').toLowerCase();
+      if (evidenceType === 'performance_report') return '🚀';
+      if (evidenceType === 'security_report') return '🛡️';
+      return '📚';
     }
+    if (event.type === 'research_progress') return '📊';
+    
     if (action.includes('scroll') || tool.includes('scroll')) return '🔄';
     if (action.includes('click') || tool.includes('click')) return '👆';
     if (action.includes('navigate') || action.includes('goto')) return '🌐';
@@ -55,6 +64,9 @@ export default function BrowserEventsSidebar({
   };
 
   const getEventDescription = (event) => {
+    if (event.type === 'sequential_thinking') {
+      return `Thought ${event.thought_number || ''}: ${event.content?.substring(0, 50) || 'Thinking...'}`;
+    }
     if (event.type === 'tool_execution') {
       return `${event.tool || 'tool'}${event.command ? ` → ${event.command}` : ''}`;
     }
@@ -65,6 +77,15 @@ export default function BrowserEventsSidebar({
       return `Result: ${event.message || 'Completed'}`;
     }
     if (event.type === 'evidence_collected') {
+      const evidenceType = (event.evidence_type || '').toLowerCase();
+      if (evidenceType === 'performance_report') {
+        const summary = event.summary || 'Performance audit captured';
+        return `Performance report (${event.domain || 'unknown'}) · ${summary}`;
+      }
+      if (evidenceType === 'security_report') {
+        const summary = event.summary || 'Security audit captured';
+        return `Security report (${event.domain || 'unknown'}) · ${summary}`;
+      }
       return `${event.evidence_type || 'Evidence'} collected (${event.domain || 'unknown'})`;
     }
     if (event.type === 'thought_rejected') {
@@ -75,14 +96,19 @@ export default function BrowserEventsSidebar({
       };
       return reasonMap[event.reason] || 'Skipped thought';
     }
+    if (event.type === 'research_progress') {
+      return `Research: ${event.message || event.description || 'Progress update'}`;
+    }
     return event.type || 'Event';
   };
 
   const getStatusColor = (event) => {
     if (event.type === 'error') return 'text-red-400';
+    if (event.type === 'sequential_thinking') return 'text-purple-300';
     if (event.type === 'tool_result' && event.status === 'success') return 'text-emerald-400';
     if (event.type === 'tool_result') return 'text-amber-400';
     if (event.type === 'evidence_collected') return 'text-cyan-300';
+    if (event.type === 'research_progress') return 'text-blue-300';
     if (event.type === 'thought_rejected') {
       const colorMap = {
         'duplicate': 'text-amber-400',
@@ -96,6 +122,13 @@ export default function BrowserEventsSidebar({
 
   const renderActionsTab = () => (
     <div className="flex-1 overflow-y-auto">
+      {/* Sequential Thinking Component */}
+      {sequentialThinkingSteps && sequentialThinkingSteps.length > 0 && (
+        <div className="mb-2">
+          <SequentialThinking thinkingSteps={sequentialThinkingSteps} />
+        </div>
+      )}
+
       {events.length === 0 ? (
         <div className="p-4 text-center">
           <div className="text-slate-500 text-sm">No browser events yet</div>
@@ -144,7 +177,75 @@ export default function BrowserEventsSidebar({
                       Similarity: {event.similarity_score.toFixed(3)}
                     </div>
                   )}
-                  {event.content && event.content.length < 100 && (
+                  {event.type === 'sequential_thinking' && event.content && (
+                    <div className="text-purple-200 mt-1 text-xs leading-relaxed">
+                      {event.content}
+                    </div>
+                  )}
+                  {event.type === 'tool_result' && event.rango_hints && (
+                    <div className="text-cyan-200 mt-1 text-xs">
+                      Rango hints: {event.rango_hints}
+                    </div>
+                  )}
+                  {event.type === 'tool_result' && event.screenshot_path && (
+                    <div className="text-blue-300 mt-1 text-xs">
+                      📸 Screenshot available
+                    </div>
+                  )}
+                  {event.type === 'evidence_collected' && event.quality_score && (
+                    <div className="text-cyan-300 mt-1 text-xs">
+                      Quality: {(event.quality_score * 100).toFixed(0)}%
+                    </div>
+                  )}
+                  {event.type === 'evidence_collected' && (event.evidence_type || '').toLowerCase() === 'performance_report' && event.metrics_overview && (
+                    <div className="text-emerald-300 mt-1 text-xs space-y-0.5">
+                      {event.metrics_overview.load_event_ms != null && (
+                        <div>Load event: {Math.round(event.metrics_overview.load_event_ms)}ms</div>
+                      )}
+                      {event.metrics_overview.dom_content_loaded_ms != null && (
+                        <div>DOM ready: {Math.round(event.metrics_overview.dom_content_loaded_ms)}ms</div>
+                      )}
+                      {event.metrics_overview.largest_paint_ms != null && (
+                        <div>LCP: {Math.round(event.metrics_overview.largest_paint_ms)}ms</div>
+                      )}
+                      {event.metrics_overview.transfer_bytes != null && (
+                        <div>Transfer: {Intl.NumberFormat().format(event.metrics_overview.transfer_bytes)} bytes</div>
+                      )}
+                      {event.metrics_overview.resource_count != null && (
+                        <div>Resources: {event.metrics_overview.resource_count}</div>
+                      )}
+                    </div>
+                  )}
+                  {event.type === 'evidence_collected' && (event.evidence_type || '').toLowerCase() === 'security_report' && event.security_summary && (
+                    <div className="text-amber-300 mt-1 text-xs space-y-0.5">
+                      {event.security_summary.security_state && (
+                        <div>State: {event.security_summary.security_state}</div>
+                      )}
+                      {typeof event.security_summary.is_secure === 'boolean' && (
+                        <div>{event.security_summary.is_secure ? 'Site secure' : 'Site insecure'}</div>
+                      )}
+                      {event.security_summary.severity_counts && Object.keys(event.security_summary.severity_counts).length > 0 && (
+                        <div>
+                          Issues: {Object.entries(event.security_summary.severity_counts)
+                            .map(([level, count]) => `${level}: ${count}`)
+                            .join(', ')}
+                        </div>
+                      )}
+                      {Array.isArray(event.security_summary.top_issues) && event.security_summary.top_issues.length > 0 && (
+                        <ul className="list-disc list-inside space-y-0.5">
+                          {event.security_summary.top_issues.slice(0, 3).map((issue, idx) => (
+                            <li key={idx}>{issue}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                  {event.type === 'research_progress' && event.synthesis_status && (
+                    <div className="text-blue-200 mt-1 text-xs">
+                      Synthesis: {event.synthesis_status}
+                    </div>
+                  )}
+                  {event.content && event.content.length < 100 && !event.type === 'sequential_thinking' && (
                     <div className="text-slate-500 mt-0.5 truncate">
                       {event.content}
                     </div>
@@ -200,7 +301,7 @@ export default function BrowserEventsSidebar({
                 <span className="text-slate-200 font-medium">{progress.phase || 'Progress'}</span>
                 <span className="text-slate-500">{formatTime(progress.timestamp)}</span>
               </div>
-              <div className="text-slate-300 mt-1 leading-snug">{progress.message}</div>
+              <div className="text-slate-300 mt-1 leading-snug">{progress.description}</div>
               {progress.missing_requirements?.length > 0 && (
                 <div className="text-amber-300 mt-1">
                   Missing: {progress.missing_requirements.join(', ')}
@@ -227,12 +328,61 @@ export default function BrowserEventsSidebar({
               className="p-2.5 rounded-lg bg-slate-700/20 border border-slate-600/20 text-xs"
             >
               <div className="flex items-center justify-between">
-                <span className="font-medium text-slate-200">{item.evidence_type || 'Evidence'}</span>
+                <span className="font-medium text-slate-200">
+                  {item.evidence_type === 'performance_report'
+                    ? 'Performance Report'
+                    : item.evidence_type === 'security_report'
+                      ? 'Security Report'
+                      : item.evidence_type || 'Evidence'}
+                </span>
                 <span className="text-slate-500">{formatTime(item.timestamp)}</span>
               </div>
               <div className="text-slate-300 mt-1">
                 {item.domain || 'Unknown domain'}
               </div>
+              {item.evidence_type === 'performance_report' && item.metrics_overview && (
+                <div className="text-emerald-300 mt-1 text-xs space-y-0.5">
+                  {item.metrics_overview.load_event_ms != null && (
+                    <div>Load event: {Math.round(item.metrics_overview.load_event_ms)}ms</div>
+                  )}
+                  {item.metrics_overview.dom_content_loaded_ms != null && (
+                    <div>DOM ready: {Math.round(item.metrics_overview.dom_content_loaded_ms)}ms</div>
+                  )}
+                  {item.metrics_overview.largest_paint_ms != null && (
+                    <div>LCP: {Math.round(item.metrics_overview.largest_paint_ms)}ms</div>
+                  )}
+                  {item.metrics_overview.transfer_bytes != null && (
+                    <div>Transfer: {Intl.NumberFormat().format(item.metrics_overview.transfer_bytes)} bytes</div>
+                  )}
+                  {item.metrics_overview.resource_count != null && (
+                    <div>Resources: {item.metrics_overview.resource_count}</div>
+                  )}
+                </div>
+              )}
+              {item.evidence_type === 'security_report' && item.security_summary && (
+                <div className="text-amber-300 mt-1 text-xs space-y-0.5">
+                  {item.security_summary.security_state && (
+                    <div>State: {item.security_summary.security_state}</div>
+                  )}
+                  {typeof item.security_summary.is_secure === 'boolean' && (
+                    <div>{item.security_summary.is_secure ? 'Site secure' : 'Site insecure'}</div>
+                  )}
+                  {item.security_summary.severity_counts && Object.keys(item.security_summary.severity_counts).length > 0 && (
+                    <div>
+                      Issues: {Object.entries(item.security_summary.severity_counts)
+                        .map(([level, count]) => `${level}: ${count}`)
+                        .join(', ')}
+                    </div>
+                  )}
+                  {Array.isArray(item.security_summary.top_issues) && item.security_summary.top_issues.length > 0 && (
+                    <ul className="list-disc list-inside space-y-0.5">
+                      {item.security_summary.top_issues.slice(0, 3).map((issue, idx) => (
+                        <li key={idx}>{issue}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
               {typeof item.quality_score === 'number' && (
                 <div className="text-slate-400 mt-1">
                   Quality: {(item.quality_score * 100).toFixed(0)}%

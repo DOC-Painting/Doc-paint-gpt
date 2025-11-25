@@ -437,6 +437,113 @@ flowchart TD
 ```
 
 ## System Flow Summary
+## The Relay Race Architecture: Human-Approved Handoff Pattern (verified Nov 2025)
+
+The complete system implements a **Relay Race** pattern where autonomous agents pass a "baton" through a human approval gate before execution. This architecture eliminates hallucination risk through file-based truth grounding and explicit human-in-the-loop (HITL) validation.
+
+### The Three Runners
+
+**Runner 1: Research Loop (Data Gathering)**
+- **Agent**: `ManusEnhancedResearchAgent` + `DataAnalystAgent`
+- **Endpoint**: `/api/research/with_analysis` (SSE streaming)
+- **File**: `app/api/research_with_analyst.py`
+- **Output**: 5 markdown specification files (the "baton")
+- **Storage**: Docker volume at `/workspace/session_{session_id}/`
+
+**The Handoff Zone: Human-in-the-Loop Approval**
+- **UI Component**: `ApprovalModal.jsx` (5 individual file buttons)
+- **File**: `manus_ui_frontend/src/components/ApprovalModal.jsx`
+- **User Actions**: View, edit, approve, or reject specs
+- **Critical Feature**: Constitution.md contains secrets (WiFi credentials, API keys) - user must validate
+
+**Runner 2: Implementation Loop (Code Building)**
+- **Agent**: MetaGPT `Engineer2` with constitution injection
+- **Endpoint**: `/api/execute-specs` (SSE streaming)
+- **File**: `app/api/spec_execution_api.py`
+- **Wrapper**: `metagpt_openmanus_wrapper.py`
+- **Execution**: Reads specs from disk, injects constitution into system prompt, builds code
+
+### The Baton: Five Specification Files
+
+Written to: `/workspace/session_{session_id}/`
+- `constitution.md` - Project principles, secrets, guardrails
+- `spec.md` - Feature specifications and user stories
+- `plan.md` - Technical implementation plan
+- `tasks.md` - Actionable task breakdown
+- `research.md` - Research findings and evidence
+
+### Exact Implementation: The Handoff Code
+
+**Step 1: Research Agent Writes Specs to Disk**
+```python
+# File: app/api/research_with_analyst.py:355-370
+workspace_dir = Path("/workspace")
+session_dir = workspace_dir / f"session_{session_id}"
+session_dir.mkdir(parents=True, exist_ok=True)
+
+for file_name, content in spec_files.items():
+    file_path = session_dir / f"{file_name}.md"
+    with open(file_path, 'w', encoding='utf-8') as f:
+        f.write(content)  # WRITES TO DISK (Source of Truth)
+```
+
+**Step 2: User Clicks Build - Handoff Triggered**
+```typescript
+// File: useOpenManus.ts:427-437
+const response = await fetch('/api/execute-specs', {
+  method: 'POST',
+  body: JSON.stringify({
+    session_id: state.sessionId,  // Links Loop1 to Loop2
+    constitution_md: state.editedSpec.constitution_md,
+    spec_md: state.editedSpec.spec_md,
+    plan_md: state.editedSpec.plan_md,
+    tasks_md: state.editedSpec.tasks_md
+  })
+});
+```
+
+**Step 3: MetaGPT Wrapper Injects Constitution**
+```python
+# File: metagpt_openmanus_wrapper.py:561-592
+engineer_system_prompt = f"""You are an expert software engineer.
+
+# PROJECT CONSTITUTION (MUST FOLLOW)
+{constitution}
+
+# APPROVED SPECIFICATIONS
+{spec}
+"""
+ctx.system_prompt = engineer_system_prompt
+engineer = Engineer2(context=ctx)
+```
+
+### Critical Architecture Principles
+
+**1. Controller-Renderer Decoupling (Anti-Hallucination)**
+- **LLM Role**: Decide WHAT to do (logic, planning)
+- **Backend Role**: Execute actions on disk (source of truth)
+- **Frontend Role**: Read and display reality (from disk)
+- **Result**: UI can never show hallucinated code because it only reads from filesystem
+
+**2. File-Based Truth Grounding**
+```
+User asks: "Show me server.py"
+UI fetches: GET /api/fs/read?path=/workspace/session_123/server.py
+Backend reads: Actual bytes from Docker volume
+Monaco displays: REAL file content (not LLM memory)
+```
+
+**3. Router Registration (Critical for Handoff)**
+```python
+# File: app/api_server.py:71-73
+from app.api.research_with_analyst import router as research_analyst_router
+app.include_router(research_analyst_router, tags=["research-analyst"])
+
+# File: app/api_server.py:110-112
+from app.api.spec_execution_api import router as spec_execution_router
+app.include_router(spec_execution_router, tags=["spec-execution"])
+```
+
 
 ### 🔄 Primary User Journey
 1. **User Interaction** → Chat UI components send requests

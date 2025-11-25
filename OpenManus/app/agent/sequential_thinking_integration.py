@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 """
 Sequential Thinking Integration for Research Agent
 
@@ -31,12 +31,20 @@ class SequentialThinkingIntegration:
         try:
             # Create MCP clients
             self.mcp_clients = MCPClients()
-            
-            # Connect to sequential thinking MCP server
+
+            # Connect to sequential thinking MCP server running in Docker.
+            # We exec into the dedicated manus-sequential-thinking container
+            # and start the Node-based MCP server entrypoint.
             await self.mcp_clients.connect_stdio(
-                command="node",
-                args=["-m", "app.mcp.server"],
-                server_id="sequential_thinking"
+                command="docker",
+                args=[
+                    "exec",
+                    "-i",
+                    "manus-sequential-thinking",
+                    "node",
+                    "dist/index.js",
+                ],
+                server_id="sequential_thinking",
             )
             
             # Find the sequential thinking tool

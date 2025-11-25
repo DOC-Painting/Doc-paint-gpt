@@ -152,6 +152,23 @@ class MCPClients(ToolCollection):
             tools_result.tools += response.tools
         return tools_result
 
+    async def execute_tool(self, tool_name: str, **kwargs) -> ToolResult:
+        """
+        Execute a tool by name with the given arguments.
+        
+        Args:
+            tool_name: Name of the tool to execute
+            **kwargs: Tool arguments
+            
+        Returns:
+            ToolResult from the tool execution
+        """
+        tool = self.tool_map.get(tool_name)
+        if not tool:
+            return ToolResult(error=f"Tool {tool_name} not found")
+        
+        return await tool.execute(**kwargs)
+    
     async def disconnect(self, server_id: str = "") -> None:
         """Disconnect from a specific MCP server or all servers if no server_id provided."""
         if server_id:

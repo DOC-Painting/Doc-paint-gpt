@@ -97,7 +97,7 @@ async def start_browser():
             headless=False,
             args=[
                 '--remote-debugging-port=9222',
-                '--remote-debugging-address=127.0.0.1', # Bind to localhost
+                '--remote-debugging-address=0.0.0.0', # Bind to all interfaces
                 '--no-sandbox',
                 '--disable-dev-shm-usage',
                 '--disable-blink-features=AutomationControlled',
@@ -263,5 +263,32 @@ echo ""
 echo "Ready for browser-use agent control!"
 echo ""
 
-# Keep container running by waiting on the main Chromium process
-wait $CHROMIUM_PID
+# Keep container running - monitor ALL critical processes
+echo "🔄 Monitoring critical processes..."
+while true; do
+    # Check if Xvfb is still running
+    if ! ps -p $XVFB_PID > /dev/null 2>&1; then
+        echo "⚠️  Xvfb died! Restarting..."
+        Xvfb $DISPLAY -screen 0 ${VIEWPORT_WIDTH}x${VIEWPORT_HEIGHT}x24 -ac +extension GLX +render -noreset &
+        XVFB_PID=$!
+        sleep 2
+    fi
+    
+    # Check if x11vnc is still running
+    if ! pgrep -x x11vnc > /dev/null 2>&1; then
+        echo "⚠️  x11vnc died! Restarting..."
+        x11vnc -display $DISPLAY -forever -shared -rfbport 5900 -nopw -quiet -bg -xkb -threads -o /var/log/x11vnc.log 2>&1
+        sleep 2
+    fi
+    
+    # Check if Chromium is still running
+    if ! ps -p $CHROMIUM_PID > /dev/null 2>&1; then
+        echo "⚠️  Chromium died! Restarting..."
+        python3 /tmp/start_browser.py > /tmp/chromium.log 2>&1 &
+        CHROMIUM_PID=$!
+        sleep 5
+    fi
+    
+    # Wait before next check
+    sleep 10
+done

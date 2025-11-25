@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from enum import Enum
 
 from app.logger import logger
+from app.evidence_store import get_evidence_store, EvidenceQuery
+from app.evidence_collector import get_evidence_collector
 
 class HandoffDecision(Enum):
     """Possible handoff decisions"""
@@ -414,7 +416,98 @@ class MetaGPTHandoffGating:
         task_description: str,
         analysis: HandoffAnalysis
     ) -> Dict[str, Any]:
-        """Prepare context for MetaGPT execution"""
+        """Prepare context for MetaGPT execution.
+
+        In addition to the original task and gating analysis, this context now
+        exposes:
+
+        - A logical description of where spec-kit files live for this session
+          (so MetaGPT can open constitution.md, spec.md, plan.md, tasks.md,
+          research.md, requirements.txt in the sandbox).
+        - A compact evidence summary derived from the normalized evidence store
+          (so MetaGPT can consult underlying research when specs are thin or
+          need adjustment).
+        """
+
+        # -----------------------------
+        # Spec files context
+        # -----------------------------
+        # NOTE: We describe locations logically; the MetaGPT runner inside
+        # manus-sandbox is responsible for resolving these into actual paths
+        # (e.g., /workspace/session_{session_id}/...).
+        spec_files = {
+            "sandbox_root_hint": f"/workspace/session_{session_id}",
+            "host_root_hint": f"workspace/session_{session_id}",
+            "filenames": [
+                "constitution.md",
+                "spec.md",
+                "plan.md",
+                "tasks.md",
+                "research.md",
+                "requirements.txt",
+            ],
+        }
+
+        # -----------------------------
+        # Evidence summary context
+        # -----------------------------
+        evidence_store = get_evidence_store()
+        evidence_collector = get_evidence_collector()
+
+        # High-level counts by type/domain/size
+        try:
+            evidence_overview = evidence_collector.get_evidence_summary(session_id)
+        except Exception as e:
+            logger.error(f"Failed to build evidence summary for MetaGPT handoff: {e}")
+            evidence_overview = {
+                "session_id": session_id,
+                "total_evidence": 0,
+                "distinct_domains": 0,
+                "domain_list": [],
+                "evidence_by_type": {},
+                "total_size_bytes": 0,
+            }
+
+        # Pull a small slice of normalized evidence for detailed inspection
+        evidence_items: List[Dict[str, Any]] = []
+        try:
+            normalized_evidence = await evidence_store.query_evidence(
+                EvidenceQuery(session_id=session_id, limit=20)
+            )
+        except Exception as e:
+            logger.error(f"Failed to query normalized evidence for MetaGPT handoff: {e}")
+            normalized_evidence = []
+
+        for ev in normalized_evidence:
+            try:
+                # Normalize potentially Enum-typed fields into primitives
+                normalized_type = getattr(ev, "normalized_type", "")
+                if not isinstance(normalized_type, str):
+                    normalized_type = str(normalized_type)
+
+                content_quality = getattr(ev, "content_quality", None)
+                if hasattr(content_quality, "value"):
+                    content_quality_val = content_quality.value
+                else:
+                    content_quality_val = str(content_quality) if content_quality is not None else None
+
+                evidence_items.append(
+                    {
+                        "evidence_id": getattr(ev, "evidence_id", ""),
+                        "title": getattr(ev, "title", ""),
+                        "domain": getattr(ev, "domain", ""),
+                        "normalized_type": normalized_type,
+                        "content_quality": content_quality_val,
+                        "content_score": getattr(ev, "content_score", None),
+                        "source_url": getattr(ev, "source_url", ""),
+                    }
+                )
+            except Exception as item_error:
+                logger.warning(
+                    f"Failed to serialize evidence item for MetaGPT context: {item_error}"
+                )
+                continue
+
         return {
             "session_id": session_id,
             "original_task": task_description,
@@ -422,14 +515,17 @@ class MetaGPTHandoffGating:
             "manus_context": {
                 "complexity_score": analysis.complexity_score,
                 "criteria_met": analysis.criteria_met,
-                "recommendations": analysis.recommendations
+                "recommendations": analysis.recommendations,
             },
             "metagpt_instructions": {
                 "focus_areas": self._extract_focus_areas(task_description),
                 "expected_outputs": self._define_expected_outputs(task_description),
-                "constraints": self._define_constraints(task_description)
+                "constraints": self._define_constraints(task_description),
             },
-            "timestamp": datetime.now().isoformat()
+            "spec_files": spec_files,
+            "evidence_overview": evidence_overview,
+            "evidence_items": evidence_items,
+            "timestamp": datetime.now().isoformat(),
         }
     
     async def _call_metagpt(self, context: Dict[str, Any]) -> Dict[str, Any]:

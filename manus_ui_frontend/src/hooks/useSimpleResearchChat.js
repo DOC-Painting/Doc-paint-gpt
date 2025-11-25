@@ -5,6 +5,38 @@ export function useSimpleResearchChat(prompt, setMessages) {
   const [currentView, setCurrentView] = useState('browser'); // Default to browser for research
   const [isProcessing, setIsProcessing] = useState(false);
   const [error, setError] = useState(null);
+  const [planSteps, setPlanSteps] = useState([]);
+  const [currentFile, setCurrentFile] = useState(null);
+  const [vncUrl, setVncUrl] = useState(null);
+  const [approvalRequired, setApprovalRequired] = useState(null);
+  const [approvedDocuments, setApprovedDocuments] = useState({});
+  const [fileTree, setFileTree] = useState([]);
+  const [evidenceTimeline, setEvidenceTimeline] = useState([]);
+  const [researchWarnings, setResearchWarnings] = useState([]);
+  const [browserEvents, setBrowserEvents] = useState([]);
+  const [researchProgress, setResearchProgress] = useState([]);
+  
+  // NEW: Research spec state for structured synthesis
+  const [researchSpec, setResearchSpec] = useState(null);      // Golden copy from API
+  const [editedSpec, setEditedSpec] = useState(null);          // Editable draft for UI
+
+  // Fetch VNC URL on mount
+  useEffect(() => {
+    const fetchVncUrl = async () => {
+      try {
+        const response = await fetch('http://localhost:8002/api/browser/vnc-url');
+        const data = await response.json();
+        if (data.vnc_url) {
+          console.log('📺 VNC URL fetched:', data.vnc_url);
+          setVncUrl(data.vnc_url);
+        }
+      } catch (error) {
+        console.error('❌ Failed to fetch VNC URL:', error);
+      }
+    };
+    
+    fetchVncUrl();
+  }, []); // Run once on mount
 
   useEffect(() => {
     if (!prompt) {
@@ -19,6 +51,12 @@ export function useSimpleResearchChat(prompt, setMessages) {
     setCurrentView('browser'); // Default to browser view for research
     setIsProcessing(true);
     setError(null);
+    setPlanSteps([]);
+    setBrowserEvents([]);
+    setResearchWarnings([]);
+    setEvidenceTimeline([]);
+    setResearchSpec(null);      // NEW: Reset spec state
+    setEditedSpec(null);        // NEW: Reset edited spec
     
     // Make API call to simple research chat
     const researchChat = async () => {
@@ -41,6 +79,26 @@ export function useSimpleResearchChat(prompt, setMessages) {
 
         const data = await response.json();
         console.log('✅ Research response received:', data);
+
+        // NEW: Capture structured_synthesis if present
+        if (data.structured_synthesis) {
+          console.log('📊 Structured synthesis received:', {
+            hasSpec: !!data.structured_synthesis,
+            evidenceCount: data.structured_synthesis?.metadata?.evidence_count,
+            isSufficient: data.structured_synthesis?.metadata?.is_sufficient,
+            hasBuildPlan: data.structured_synthesis?.build_plan?.length > 0
+          });
+          
+          // Deep clone for editedSpec (simple JSON clone since it's pure data)
+          const specCopy = JSON.parse(JSON.stringify(data.structured_synthesis));
+          
+          setResearchSpec(data.structured_synthesis);  // Golden copy
+          setEditedSpec(specCopy);                     // Editable draft
+        } else {
+          console.log('ℹ️ No structured_synthesis in response (may be using coarse evidence)');
+          setResearchSpec(null);
+          setEditedSpec(null);
+        }
 
         // Add research assistant response to messages
         setMessages(prev => [...prev, {
@@ -92,11 +150,32 @@ export function useSimpleResearchChat(prompt, setMessages) {
     console.log('🗑️ Simple research chat session cleared');
   };
 
+  // Placeholder approval handlers for simple research mode
+  const handleApprove = () => {
+    console.log('Simple research mode: Approve not implemented');
+  };
+
+  const handleReject = () => {
+    console.log('Simple research mode: Reject not implemented');
+  };
+
   return {
     phase,
     currentView,
     isProcessing,
     error,
+    planSteps,
+    currentFile,
+    vncUrl,
+    approvalRequired,
+    approvedDocuments,
+    fileTree,
+    evidenceTimeline,
+    researchWarnings,
+    browserEvents,
+    researchProgress,
+    handleApprove,
+    handleReject,
     stopResearch,
     clearSession
   };

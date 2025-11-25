@@ -1,168 +1,151 @@
-import { Plus, Sparkles, CheckCircle2, Loader2, Circle, FileText, Folder, File } from 'lucide-react';
+import { useState } from 'react';
+import { 
+  LayoutDashboard, 
+  FileText, 
+  Terminal, 
+  Settings, 
+  ChevronLeft, 
+  ChevronRight,
+  Play,
+  CheckCircle,
+  Clock,
+  AlertCircle
+} from 'lucide-react';
 
-export default function Sidebar({ onNewTask, phase, planSteps, approvedDocuments, fileTree }) {
-  // Determine status of each pipeline stage
-  const getStageStatus = (stage) => {
-    if (stage === 'design') {
-      if (phase === 'design') return 'in_progress';
-      if (phase === 'build' || phase === 'done') return 'completed';
-      return 'pending';
+export default function Sidebar({ 
+  onNewTask, 
+  phase, 
+  planSteps = [], 
+  approvedDocuments = {}, 
+  fileTree = [], 
+  researchSpec, 
+  editedSpec, 
+  citationSnapshot, 
+  onSubmitBuild 
+}) {
+  const [collapsed, setCollapsed] = useState(false);
+  const [activeTab, setActiveTab] = useState('dashboard');
+
+  const menuItems = [
+    { id: 'dashboard', icon: LayoutDashboard, label: 'Dashboard' },
+    { id: 'files', icon: FileText, label: 'Files' },
+    { id: 'terminal', icon: Terminal, label: 'Terminal' },
+    { id: 'settings', icon: Settings, label: 'Settings' }
+  ];
+
+  const getPhaseColor = (p) => {
+    switch (p) {
+      case 'researching': return 'text-blue-400';
+      case 'reviewing': return 'text-purple-400';
+      case 'building': return 'text-emerald-400';
+      case 'completed': return 'text-green-400';
+      default: return 'text-slate-400';
     }
-    if (stage === 'ard') {
-      if (phase === 'build') return 'completed';
-      if (phase === 'design') return 'in_progress';
-      return 'pending';
-    }
-    if (stage === 'build') {
-      if (phase === 'done') return 'completed';
-      if (phase === 'build') return 'in_progress';
-      return 'pending';
-    }
-    return 'pending';
   };
 
-  const StatusIcon = ({ status }) => {
-    if (status === 'completed') return <CheckCircle2 className="w-4 h-4 text-emerald-400" />;
-    if (status === 'in_progress') return <Loader2 className="w-4 h-4 text-teal-400 animate-spin" />;
-    return <Circle className="w-4 h-4 text-slate-600" />;
+  const getPhaseLabel = (p) => {
+    switch (p) {
+      case 'researching': return 'Researching';
+      case 'reviewing': return 'Reviewing';
+      case 'building': return 'Building';
+      case 'completed': return 'Completed';
+      default: return 'Idle';
+    }
   };
-
-  const designStatus = getStageStatus('design');
-  const ardStatus = getStageStatus('ard');
-  const buildStatus = getStageStatus('build');
 
   return (
-    <div className="h-full flex flex-col p-4">
-      <button
-        onClick={onNewTask}
-        className="w-full px-4 py-3 bg-gradient-to-r from-teal-600 to-cyan-600 hover:from-teal-500 hover:to-cyan-500 text-white rounded-xl flex items-center justify-center gap-2 transition-all shadow-lg teal-glow font-medium"
-      >
-        <Plus className="w-5 h-5" />
-        New Task
-      </button>
-      
-      <div className="flex-1 mt-6">
-        <div className="flex items-center gap-2 text-xs text-slate-400 uppercase tracking-wider mb-3 font-medium">
-          <Sparkles className="w-3.5 h-3.5 text-teal-400" />
-          Pipeline Status
-        </div>
-        <div className="space-y-2.5">
-          {/* Stage 1: MetaGPT Design */}
-          <div className={`p-3 rounded-xl border transition-all ${
-            designStatus === 'in_progress' 
-              ? 'border-teal-500/50 bg-teal-500/10' 
-              : designStatus === 'completed'
-              ? 'border-emerald-500/30 bg-emerald-500/5'
-              : 'border-slate-700/50 glass-hover'
-          }`}>
-            <div className="font-medium text-slate-200 flex items-center gap-2 text-sm">
-              <span className="w-5 h-5 rounded-lg bg-blue-500/20 flex items-center justify-center text-xs text-blue-400">1</span>
-              MetaGPT Design
-              <StatusIcon status={designStatus} />
+    <div className={`h-full flex flex-col bg-slate-900/50 backdrop-blur-xl border-r border-white/10 transition-all duration-300 ${collapsed ? 'w-16' : 'w-64'}`}>
+      {/* Header */}
+      <div className="p-4 flex items-center justify-between border-b border-white/10">
+        {!collapsed && (
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-teal-500 to-cyan-600 flex items-center justify-center text-white font-bold">
+              M
             </div>
-            <div className="text-xs text-slate-400 mt-1.5 ml-7">
-              {designStatus === 'in_progress' ? 'Designing architecture...' : 'PM → Architect → Engineer'}
+            <span className="font-bold text-white">Manus</span>
+          </div>
+        )}
+        <button 
+          onClick={() => setCollapsed(!collapsed)}
+          className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 transition-colors"
+        >
+          {collapsed ? <ChevronRight size={16} /> : <ChevronLeft size={16} />}
+        </button>
+      </div>
+
+      {/* New Task Button */}
+      <div className="p-4">
+        <button
+          onClick={onNewTask}
+          className={`w-full flex items-center justify-center gap-2 bg-gradient-to-r from-teal-500 to-cyan-600 hover:from-teal-400 hover:to-cyan-500 text-white rounded-xl p-3 transition-all shadow-lg shadow-teal-500/20 ${collapsed ? 'px-0' : ''}`}
+        >
+          <Play size={18} fill="currentColor" />
+          {!collapsed && <span className="font-medium">New Task</span>}
+        </button>
+      </div>
+
+      {/* Navigation */}
+      <nav className="flex-1 px-2 space-y-1 overflow-y-auto">
+        {menuItems.map((item) => (
+          <button
+            key={item.id}
+            onClick={() => setActiveTab(item.id)}
+            className={`w-full flex items-center gap-3 p-3 rounded-xl transition-all ${
+              activeTab === item.id 
+                ? 'bg-white/10 text-white shadow-lg backdrop-blur-sm' 
+                : 'text-slate-400 hover:bg-white/5 hover:text-white'
+            }`}
+          >
+            <item.icon size={20} />
+            {!collapsed && <span className="font-medium">{item.label}</span>}
+          </button>
+        ))}
+
+        {/* Phase Status */}
+        {!collapsed && (
+          <div className="mt-8 px-4">
+            <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-4">
+              Current Phase
             </div>
-            {/* Approved Documents */}
-            {approvedDocuments?.prd && (
-              <div className="mt-2 ml-7 flex items-center gap-1.5 text-xs text-emerald-400">
-                <FileText className="w-3 h-3" />
-                <span>{approvedDocuments.prd.filename}</span>
-                <CheckCircle2 className="w-3 h-3" />
+            <div className="bg-slate-800/50 rounded-xl p-4 border border-white/5">
+              <div className={`flex items-center gap-2 font-medium mb-2 ${getPhaseColor(phase)}`}>
+                <div className="w-2 h-2 rounded-full bg-current animate-pulse" />
+                {getPhaseLabel(phase)}
               </div>
-            )}
-          </div>
-
-          {/* Stage 2: ARD Generation */}
-          <div className={`p-3 rounded-xl border transition-all ${
-            ardStatus === 'in_progress' 
-              ? 'border-teal-500/50 bg-teal-500/10' 
-              : ardStatus === 'completed'
-              ? 'border-emerald-500/30 bg-emerald-500/5'
-              : 'border-slate-700/50 glass-hover'
-          }`}>
-            <div className="font-medium text-slate-200 flex items-center gap-2 text-sm">
-              <span className="w-5 h-5 rounded-lg bg-purple-500/20 flex items-center justify-center text-xs text-purple-400">2</span>
-              ARD Generation
-              <StatusIcon status={ardStatus} />
-            </div>
-            <div className="text-xs text-slate-400 mt-1.5 ml-7">
-              {ardStatus === 'in_progress' ? 'Creating requirements...' : 'Architecture Requirements'}
-            </div>
-            {/* Approved Documents */}
-            {approvedDocuments?.ard && (
-              <div className="mt-2 ml-7 flex items-center gap-1.5 text-xs text-emerald-400">
-                <FileText className="w-3 h-3" />
-                <span>{approvedDocuments.ard.filename}</span>
-                <CheckCircle2 className="w-3 h-3" />
-              </div>
-            )}
-          </div>
-
-          {/* Stage 3: OpenManus Build */}
-          <div className={`p-3 rounded-xl border transition-all ${
-            buildStatus === 'in_progress' 
-              ? 'border-teal-500/50 bg-teal-500/10' 
-              : buildStatus === 'completed'
-              ? 'border-emerald-500/30 bg-emerald-500/5'
-              : 'border-slate-700/50 glass-hover'
-          }`}>
-            <div className="font-medium text-slate-200 flex items-center gap-2 text-sm">
-              <span className="w-5 h-5 rounded-lg bg-emerald-500/20 flex items-center justify-center text-xs text-emerald-400">3</span>
-              OpenManus Build
-              <StatusIcon status={buildStatus} />
-            </div>
-            <div className="text-xs text-slate-400 mt-1.5 ml-7">
-              {buildStatus === 'in_progress' 
-                ? `Building... (${planSteps?.filter(s => s.status === 'completed').length || 0}/${planSteps?.length || 0} steps)` 
-                : 'Live code execution'}
-            </div>
-          </div>
-        </div>
-
-        {/* File Tree Section */}
-        {fileTree && fileTree.length > 0 && (
-          <div className="mt-4">
-            <div className="flex items-center gap-2 mb-3">
-              <Folder className="w-4 h-4 text-teal-400" />
-              <h3 className="text-sm font-semibold text-slate-200">Project Files</h3>
-              <span className="text-xs text-slate-500">({fileTree.length})</span>
-            </div>
-            
-            <div className="space-y-0.5 max-h-64 overflow-y-auto font-mono text-[11px]">
-              {fileTree.map((file, idx) => {
-                if (!file || !file.path) return null;
-                const parts = file.path.split('/');
-                const fileName = parts[parts.length - 1];
-                const depth = parts.length - 1;
-                const isLast = idx === fileTree.length - 1;
-                
-                const getFileIcon = (type) => {
-                  const icons = {
-                    'md': '📄', 'json': '⚙️', 'html': '🌐', 'css': '🎨',
-                    'js': '📜', 'jsx': '⚛️', 'py': '🐍', 'go': '🔷'
-                  };
-                  return icons[type] || '📄';
-                };
-                
-                return (
-                  <div 
-                    key={idx}
-                    className="flex items-center gap-1 px-2 py-1 hover:bg-slate-700/30 rounded"
-                    style={{ paddingLeft: `${depth * 12 + 8}px` }}
-                  >
-                    <span className="text-slate-600">{isLast ? '└─' : '├─'}</span>
-                    <span>{getFileIcon(file.type)}</span>
-                    <span className="text-slate-300 truncate flex-1">{fileName}</span>
-                    <span className="text-slate-600 text-[9px]">
-                      {file.size ? `${(file.size / 1024).toFixed(1)}kb` : ''}
+              
+              {/* Progress Steps */}
+              <div className="space-y-3 mt-4">
+                {planSteps.map((step, idx) => (
+                  <div key={idx} className="flex items-start gap-3 text-sm">
+                    {step.status === 'completed' ? (
+                      <CheckCircle size={16} className="text-emerald-400 mt-0.5" />
+                    ) : step.status === 'running' ? (
+                      <Clock size={16} className="text-blue-400 mt-0.5 animate-spin-slow" />
+                    ) : (
+                      <div className="w-4 h-4 rounded-full border-2 border-slate-600 mt-0.5" />
+                    )}
+                    <span className={step.status === 'completed' ? 'text-slate-400 line-through' : 'text-slate-200'}>
+                      {step.title}
                     </span>
                   </div>
-                );
-              })}
+                ))}
+              </div>
             </div>
           </div>
         )}
+      </nav>
+
+      {/* User Profile */}
+      <div className="p-4 border-t border-white/10">
+        <div className={`flex items-center gap-3 ${collapsed ? 'justify-center' : ''}`}>
+          <div className="w-8 h-8 rounded-full bg-gradient-to-r from-purple-500 to-pink-500" />
+          {!collapsed && (
+            <div className="flex-1 min-w-0">
+              <div className="font-medium text-white truncate">User</div>
+              <div className="text-xs text-slate-400 truncate">Pro Plan</div>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

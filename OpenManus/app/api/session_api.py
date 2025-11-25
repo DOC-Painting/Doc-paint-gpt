@@ -309,6 +309,5 @@ async def initialize_existing_sessions():
     except Exception as e:
         logger.warning(f"Failed to initialize existing sessions: {e}")
 
-# Initialize on module import
-import asyncio
-asyncio.create_task(initialize_existing_sessions())
+# Removed module-level asyncio.create_task to prevent RuntimeError
+# Initialization should be handled by the main application startup event

@@ -16,16 +16,16 @@ export default function SequentialThinking({ thinkingSteps = [] }) {
     <div className="mt-4 px-3 pb-4">
       <button
         onClick={() => setExpanded(!expanded)}
-        className="w-full flex items-center justify-between text-xs text-slate-300 uppercase tracking-wider mb-3 font-semibold hover:text-slate-100 transition-colors"
+        className="w-full flex items-center justify-between text-xs text-slate-300 uppercase tracking-wider mb-3 font-semibold hover:text-emerald-300 transition-all p-3 rounded-xl neo-raised hover:neo-pressed"
       >
         <div className="flex items-center gap-2">
-          <span className="inline-flex items-center justify-center w-7 h-7 rounded-lg bg-emerald-500/10 text-emerald-300">
-            <Brain className="w-3.5 h-3.5" />
+          <span className="inline-flex items-center justify-center w-8 h-8 rounded-xl bg-emerald-500/20 text-emerald-300">
+            <Brain className="w-4 h-4" />
           </span>
           <div className="flex flex-col items-start">
             <span className="leading-none">Sequential Thinking</span>
             <span className="text-[10px] font-normal text-slate-500 normal-case">
-              {currentThought}/{totalThoughts} steps recorded
+              {currentThought}/{totalThoughts} steps
             </span>
           </div>
         </div>
@@ -64,10 +64,10 @@ export default function SequentialThinking({ thinkingSteps = [] }) {
                 </span>
 
                 <div
-                  className={`rounded-xl border text-xs p-3.5 transition-all ${
+                  className={`rounded-xl border text-xs p-4 transition-all backdrop-blur-sm ${
                     isLatest
-                      ? 'bg-emerald-500/15 border-emerald-400/40 shadow-[0_0_20px_-12px_rgba(16,185,129,1)]'
-                      : 'bg-slate-800/40 border-slate-700/60'
+                      ? 'neo-raised border-emerald-400/40 shadow-[0_0_20px_-8px_rgba(16,185,129,0.8)]'
+                      : 'neo-pressed border-slate-700/60'
                   }`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-slate-400 mb-2">

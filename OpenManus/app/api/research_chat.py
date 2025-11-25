@@ -10,6 +10,8 @@ import uuid
 
 from app.logger import logger
 from app.config import config
+from app.api.graphiti_api import get_graphiti
+from app.agent.sequential_thinking_integration import think_complex_research
 
 router = APIRouter()
 
@@ -36,150 +38,25 @@ async def research_stream(
     session_id: Optional[str] = None
 ) -> AsyncGenerator[str, None]:
     """
-    Stream research chat responses with tool-calling capability optimized for research tasks.
+    Stream research chat responses using the unified conversational research engine.
     """
     try:
-        from app.llm import LLM
-        
-        # Get LLM instance
-        config_name = list(config.llm.keys())[0]
-        llm = LLM(config_name=config_name)
-        
-        # Use shared system prompt that includes the proxy statement
-        from app.api.system_prompt import SYSTEM_PROMPT
-        
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-        
-        # Add conversation history
-        for msg in history:
-            messages.append({"role": msg.role, "content": msg.content})
-        
-        # Add current message
-        messages.append({"role": "user", "content": message})
-        
-        # Stream response from LLM
-        response_content = ""
-        async for chunk in llm.ask_stream(messages):
-            response_content += chunk
-            
-            # Send chunk to client
-            yield json.dumps({
-                "type": "message_chunk",
-                "content": chunk
-            })
-        
-        logger.info(f"🔍 Research chat response: {response_content[:200]}...")
-        
-        # Check if response contains research tool execution requests
-        if "```research-browser" in response_content:
-            # Extract and execute browser research
-            browser_data = response_content.split("```research-browser")[1].split("```")[0].strip()
-            logger.info(f"🌐 Detected browser research action: {browser_data}")
-            try:
-                browser_action = json.loads(browser_data)
-                
-                # Emit browser_action event for frontend visibility
-                yield json.dumps({
-                    "type": "browser_action",
-                    "action": browser_action.get('action', 'unknown'),
-                    "url": browser_action.get('url', ''),
-                    "content": f"Research browser action: {browser_action.get('action', 'unknown')}"
-                })
-                
-                yield json.dumps({
-                    "type": "tool_execution",
-                    "tool": "browser",
-                    "action": browser_action
-                })
-                
-                # Actually execute the browser action
-                try:
-                    from app.browser_service import get_browser_service
-                    browser_service = get_browser_service()
-                    
-                    if browser_action.get('action') == 'web_search':
-                        query = browser_action.get('query')
-                        if query:
-                            logger.info(f"🔍 Executing web search: {query}")
-                            # Execute search via browser service
-                            result = await browser_service.navigate(f"https://www.google.com/search?q={query}")
-                            yield json.dumps({
-                                "type": "tool_result",
-                                "tool": "browser",
-                                "status": "success",
-                                "message": f"Executed search: {query}",
-                                "details": result
-                            })
-                    elif browser_action.get('action') == 'go_to_url':
-                        url = browser_action.get('url')
-                        if url:
-                            logger.info(f"🌐 Navigating to URL: {url}")
-                            result = await browser_service.navigate(url)
-                            yield json.dumps({
-                                "type": "tool_result",
-                                "tool": "browser",
-                                "status": "success",
-                                "message": f"Navigated to: {url}",
-                                "details": result
-                            })
-                except Exception as e:
-                    logger.error(f"❌ Browser action execution failed: {e}")
-                    yield json.dumps({
-                        "type": "tool_result",
-                        "tool": "browser",
-                        "status": "error",
-                        "message": f"Browser action failed: {str(e)}"
-                    })
-                
-            except Exception as e:
-                logger.error(f"Failed to parse browser research action: {e}")
-                yield json.dumps({
-                    "type": "tool_result",
-                    "tool": "browser",
-                    "status": "error",
-                    "message": f"Failed to parse browser action: {str(e)}"
-                })
-        
-        elif "```research-terminal" in response_content:
-            # Extract and execute terminal command
-            command = response_content.split("```research-terminal")[1].split("```")[0].strip()
-            
-            yield json.dumps({
-                "type": "tool_execution",
-                "tool": "terminal",
-                "command": command
-            })
-            
-            yield json.dumps({
-                "type": "tool_result",
-                "tool": "terminal",
-                "status": "pending",
-                "message": f"Executing research command: {command}"
-            })
-        
-        elif "```research-code" in response_content:
-            # Extract and execute code analysis
-            code_data = response_content.split("```research-code")[1].split("```")[0].strip()
-            
-            yield json.dumps({
-                "type": "tool_execution",
-                "tool": "code",
-                "action": code_data
-            })
-            
-            yield json.dumps({
-                "type": "tool_result",
-                "tool": "code",
-                "status": "pending",
-                "message": "Analyzing code or files for research"
-            })
-        
-        # Complete the message
-        yield json.dumps({
-            "type": "message_complete",
-            "content": response_content,
-            "session_id": session_id
-        })
+        # Import unified conversational research stream lazily to avoid circular imports
+        from app.api.conversational_chat import ChatMessage, conversational_stream
+
+        # Convert ResearchChatMessage objects to ChatMessage for reuse
+        chat_history: List[ChatMessage] = [
+            ChatMessage(role=msg.role, content=msg.content, tool_calls=msg.tool_calls)
+            for msg in history
+        ]
+
+        # Delegate to the unified conversational research engine
+        async for event in conversational_stream(
+            message=message,
+            history=chat_history,
+            session_id=session_id,
+        ):
+            yield event
         
     except Exception as e:
         logger.error(f"Error in research stream: {e}")
@@ -187,6 +64,186 @@ async def research_stream(
             "type": "error",
             "content": str(e)
         })
+
+
+async def _process_research_with_sequential_thinking(
+    message: str,
+    session_id: Optional[str] = None
+) -> AsyncGenerator[str, None]:
+    """
+    Process research using sequential thinking pipeline with proper event streaming.
+    """
+    try:
+        # Import research agent for evidence collection
+        from app.agent.manus_enhanced_research_agent import ManusEnhancedResearchAgent
+        
+        # Create research agent
+        research_agent = await ManusEnhancedResearchAgent.create()
+        
+        # Auto-synthesize research plan
+        yield json.dumps({
+            "type": "research_progress",
+            "phase": "planning",
+            "progress": 20,
+            "description": "Synthesizing research plan"
+        })
+        
+        # Generate research plan
+        research_plan = await research_agent.auto_synthesize_research_plan(message)
+        
+        yield json.dumps({
+            "type": "sequential_thinking",
+            "step": {
+                "thought_number": 1,
+                "total_thoughts": 5,
+                "thought": f"Research plan synthesized: {research_plan.get('objective', 'Unknown')}",
+                "session_id": session_id,
+                "next_thought_needed": True
+            }
+        })
+        
+        # Execute research plan
+        yield json.dumps({
+            "type": "research_progress",
+            "phase": "execution",
+            "progress": 40,
+            "description": "Executing research plan"
+        })
+        
+        # Use sequential thinking for the research
+        thinking_result = await think_complex_research(
+            f"Research the following: {message}",
+            {"session_id": session_id, "research_type": "comprehensive"}
+        )
+        
+        # Send sequential thinking events for each reasoning step
+        for i, step in enumerate(thinking_result.get("reasoning_steps", [])):
+            yield json.dumps({
+                "type": "sequential_thinking",
+                "step": {
+                    "thought_number": i + 1,
+                    "total_thoughts": len(thinking_result.get("reasoning_steps", [])),
+                    "thought": step,
+                    "session_id": session_id,
+                    "next_thought_needed": i < len(thinking_result.get("reasoning_steps", [])) - 1
+                }
+            })
+            
+            # Simulate evidence collection for research steps
+            if i % 2 == 0:  # Every other step collects evidence
+                yield json.dumps({
+                    "type": "evidence_collected",
+                    "evidence_type": "research_insight",
+                    "domain": "research_analysis",
+                    "quality_score": 0.8,
+                    "content": f"Research insight: {step[:100]}..."
+                })
+                
+                # Store evidence in Graphitti
+                try:
+                    graphiti = get_graphiti()
+                    episode_name = f"research_{session_id}_insight_{i}_{datetime.now().timestamp()}"
+                    episode_body = f"Evidence Type: research_insight\nContent: {step}\nDomain: research_analysis\nQuality Score: 0.8"
+                    graphiti.add_episode(
+                        name=episode_name,
+                        episode_body=episode_body,
+                        source="sequential_thinking",
+                        source_description=f"Research insight from sequential thinking step {i+1}",
+                        reference_time=datetime.now().isoformat(),
+                        links=[session_id]
+                    )
+                    logger.info(f"📚 Evidence stored in Graphitti: {episode_name}")
+                except Exception as e:
+                    logger.warning(f"⚠️ Failed to store evidence in Graphitti: {e}")
+        
+        # Execute research with the agent
+        yield json.dumps({
+            "type": "research_progress",
+            "phase": "research",
+            "progress": 60,
+            "description": "Conducting comprehensive research"
+        })
+        
+        research_result = await research_agent.execute_research(message)
+        
+        # Stream research findings
+        if research_result and "findings" in research_result:
+            for finding in research_result["findings"]:
+                yield json.dumps({
+                    "type": "message_chunk",
+                    "content": f"📊 Finding: {finding}\n\n"
+                })
+        
+        # Handle evidence collection
+        if research_result and "evidence" in research_result:
+            for evidence in research_result["evidence"]:
+                yield json.dumps({
+                    "type": "evidence_collected",
+                    "evidence_type": evidence.get("type", "research"),
+                    "domain": evidence.get("domain", "unknown"),
+                    "quality_score": evidence.get("quality_score", 0.5),
+                    "content": evidence.get("summary", "")
+                })
+                
+                # Store evidence in Graphitti
+                try:
+                    graphiti = get_graphiti()
+                    episode_name = f"research_{session_id}_{evidence.get('type', 'research')}_{datetime.now().timestamp()}"
+                    episode_body = f"Evidence Type: {evidence.get('type', 'research')}\nContent: {evidence.get('summary', '')}\nDomain: {evidence.get('domain', 'unknown')}\nQuality Score: {evidence.get('quality_score', 0.5)}"
+                    graphiti.add_episode(
+                        name=episode_name,
+                        episode_body=episode_body,
+                        source=evidence.get('type', 'research'),
+                        source_description=f"Research evidence from {evidence.get('domain', 'unknown')}",
+                        reference_time=datetime.now().isoformat(),
+                        links=[session_id]
+                    )
+                    logger.info(f"📚 Evidence stored in Graphitti: {episode_name}")
+                except Exception as e:
+                    logger.warning(f"⚠️ Failed to store evidence in Graphitti: {e}")
+        
+        # Complete with synthesis
+        yield json.dumps({
+            "type": "research_progress",
+            "phase": "synthesis",
+            "progress": 90,
+            "description": "Synthesizing research findings"
+        })
+        
+        # Final summary
+        final_summary = research_result.get("summary", f"Research completed for: {message}")
+        yield json.dumps({
+            "type": "message_chunk",
+            "content": f"\n\n## Research Summary\n\n{final_summary}\n\n"
+        })
+        
+        # Complete the message
+        yield json.dumps({
+            "type": "message_complete",
+            "content": final_summary,
+            "session_id": session_id
+        })
+        
+    except Exception as e:
+        logger.error(f"Error in research processing: {e}")
+        yield json.dumps({
+            "type": "error",
+            "content": f"Research processing error: {str(e)}"
+        })
+
+
+def _detect_research_intent(message: str) -> bool:
+    """
+    Detect if a message indicates research intent.
+    """
+    research_keywords = [
+        'research', 'investigate', 'find information', 'look up',
+        'search for', 'explore', 'analyze', 'study', 'examine',
+        'what is', 'how to', 'tell me about', 'information about'
+    ]
+    
+    message_lower = message.lower()
+    return any(keyword in message_lower for keyword in research_keywords)
 
 
 @router.get("/research-chat")

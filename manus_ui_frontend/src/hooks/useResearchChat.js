@@ -8,8 +8,36 @@ export function useResearchChat(prompt, setMessages) {
   const [error, setError] = useState(null);
   const [sessionId, setSessionId] = useState(null);
   const [connectionStatus, setConnectionStatus] = useState('disconnected'); // 'connecting', 'connected', 'disconnected', 'error'
+  const [planSteps, setPlanSteps] = useState([]);
+  const [currentFile, setCurrentFile] = useState(null);
+  const [vncUrl, setVncUrl] = useState(null);
+  const [approvalRequired, setApprovalRequired] = useState(null);
+  const [approvedDocuments, setApprovedDocuments] = useState({});
+  const [fileTree, setFileTree] = useState([]);
+  const [evidenceTimeline, setEvidenceTimeline] = useState([]);
+  const [researchWarnings, setResearchWarnings] = useState([]);
+  const [browserEvents, setBrowserEvents] = useState([]);
+  const [researchProgress, setResearchProgress] = useState([]);
   const retryCount = useRef(0);
   const maxRetries = 3;
+
+  // Fetch VNC URL on mount
+  useEffect(() => {
+    const fetchVncUrl = async () => {
+      try {
+        const response = await fetch('http://localhost:8002/api/browser/vnc-url');
+        const data = await response.json();
+        if (data.vnc_url) {
+          console.log('📺 VNC URL fetched:', data.vnc_url);
+          setVncUrl(data.vnc_url);
+        }
+      } catch (error) {
+        console.error('❌ Failed to fetch VNC URL:', error);
+      }
+    };
+    
+    fetchVncUrl();
+  }, []); // Run once on mount
 
   // Generate or retrieve session ID from localStorage
   useEffect(() => {
@@ -100,6 +128,60 @@ export function useResearchChat(prompt, setMessages) {
               content: `${data.message} - ${data.status}`,
               phase: 'researching',
               sessionId: sessionId
+            }]);
+            break;
+
+          case 'plan':
+            setPlanSteps(data.content.map(text => ({
+              text,
+              status: 'pending',
+              icon: '📋'
+            })));
+            break;
+            
+          case 'plan_update':
+            setPlanSteps(prev => prev.map((step, idx) =>
+              idx === data.step_index
+                ? { ...step, status: data.status }
+                : step
+            ));
+            break;
+            
+          case 'browser_action':
+            // Add browser action to events list
+            setBrowserEvents(prev => [...prev, {
+              action: data.action,
+              url: data.url,
+              content: data.content,
+              timestamp: new Date().toISOString()
+            }]);
+            setCurrentView('browser');
+            break;
+            
+          case 'research_warning':
+            setResearchWarnings(prev => [...prev, {
+              message: data.message,
+              severity: data.severity || 'warning',
+              timestamp: new Date().toISOString()
+            }]);
+            break;
+            
+          case 'evidence_collected':
+            setEvidenceTimeline(prev => [...prev, {
+              evidence_type: data.evidence_type,
+              citation_key: data.citation_key,
+              domain: data.domain,
+              quality_score: data.quality_score,
+              timestamp: new Date().toISOString()
+            }]);
+            break;
+            
+          case 'research_progress':
+            setResearchProgress(prev => [...prev, {
+              step: data.step,
+              progress: data.progress,
+              description: data.description,
+              timestamp: new Date().toISOString()
             }]);
             break;
             
@@ -217,6 +299,15 @@ export function useResearchChat(prompt, setMessages) {
     }
   };
 
+  // Placeholder approval handlers for research mode
+  const handleApprove = () => {
+    console.log('Research mode: Approve not implemented');
+  };
+
+  const handleReject = () => {
+    console.log('Research mode: Reject not implemented');
+  };
+
   return {
     phase,
     currentView,
@@ -224,6 +315,18 @@ export function useResearchChat(prompt, setMessages) {
     error,
     sessionId,
     connectionStatus,
+    planSteps,
+    currentFile,
+    vncUrl,
+    approvalRequired,
+    approvedDocuments,
+    fileTree,
+    evidenceTimeline,
+    researchWarnings,
+    browserEvents,
+    researchProgress,
+    handleApprove,
+    handleReject,
     stopResearch,
     clearSession,
     reconnect

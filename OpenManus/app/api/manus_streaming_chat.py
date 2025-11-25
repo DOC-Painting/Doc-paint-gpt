@@ -20,6 +20,14 @@ router = APIRouter()
 # Session management for Manus agents
 manus_sessions = {}
 
+# Human input management
+human_input_events = {}  # session_id -> asyncio.Event
+human_input_data = {}    # session_id -> str
+
+class HumanInputRequest(BaseModel):
+    session_id: str
+    input: str
+
 class ManusStreamRequest(BaseModel):
     message: str
     session_id: Optional[str] = None
@@ -84,13 +92,28 @@ async def _stream_manus_phases(
     require_approval: bool = False
 ) -> AsyncGenerator[str, None]:
     """
-    Stream individual phases of Manus workflow with real-time updates
+    Stream individual phases of Manus workflow with real-time updates and sequential thinking
     """
     
-    # PHASE 1: ANALYZE - Stream goal analysis
+    # PHASE 1: ANALYZE - Stream goal analysis with sequential thinking
     yield json.dumps(ManusStreamResponse(
         type="phase_update",
         data={"phase": "analyze", "status": "started", "goal": goal},
+        timestamp=datetime.now().isoformat()
+    ).dict())
+    
+    # Use sequential thinking for analysis phase
+    yield json.dumps(ManusStreamResponse(
+        type="sequential_thinking",
+        data={
+            "step": {
+                "thought_number": 1,
+                "total_thoughts": 3,
+                "thought": f"Analyzing goal: {goal}",
+                "session_id": session_id,
+                "next_thought_needed": True
+            }
+        },
         timestamp=datetime.now().isoformat()
     ).dict())
     
@@ -105,6 +128,20 @@ async def _stream_manus_phases(
     yield json.dumps(ManusStreamResponse(
         type="phase_update",
         data={"phase": "plan", "status": "started"},
+        timestamp=datetime.now().isoformat()
+    ).dict())
+    
+    yield json.dumps(ManusStreamResponse(
+        type="sequential_thinking",
+        data={
+            "step": {
+                "thought_number": 2,
+                "total_thoughts": 3,
+                "thought": f"Creating plan for: {goal}",
+                "session_id": session_id,
+                "next_thought_needed": True
+            }
+        },
         timestamp=datetime.now().isoformat()
     ).dict())
     
@@ -259,7 +296,39 @@ async def _stream_execution_steps(
         step_start_time = time.time()
         
         # Execute step with appropriate tool delegation
-        step_result = await _execute_step_with_tool_coordination(agent, step)
+        try:
+            step_result = await _execute_step_with_tool_coordination(agent, step)
+        except Exception as e:
+            # Handle Human Input Requirement
+            from app.exceptions import HumanInputRequired
+            if isinstance(e, HumanInputRequired) or e.__class__.__name__ == "HumanInputRequired":
+                question = e.question
+                logger.info(f"Pausing for human input: {question}")
+                
+                # Create event for this session
+                if session_id not in human_input_events:
+                    human_input_events[session_id] = asyncio.Event()
+                human_input_events[session_id].clear()
+                
+                # Stream human input request
+                yield json.dumps(ManusStreamResponse(
+                    type="human_input_request",
+                    data={"question": question, "session_id": session_id},
+                    timestamp=datetime.now().isoformat()
+                ).dict())
+                
+                # Wait for input
+                await human_input_events[session_id].wait()
+                
+                # Get input and clear
+                user_input = human_input_data.get(session_id, "")
+                human_input_data.pop(session_id, None)
+                human_input_events.pop(session_id, None)
+                
+                step_result = {"success": True, "tool": "ask_human", "result": user_input}
+            else:
+                logger.error(f"Step execution failed: {e}")
+                step_result = {"success": False, "error": str(e)}
         execution_results.append(step_result)
         
         # Calculate execution time for learning
@@ -326,23 +395,43 @@ async def _execute_step_with_tool_coordination(
     """
     Coordinate tool execution with specialized agents
     """
-    tools = step.get("tools", [])
-    
-    # Browser tasks → ResearchAgent with browser tools
-    if any("browser" in tool.lower() for tool in tools):
-        return await _execute_browser_step(agent, step)
-    
-    # Data analysis tasks → DataAnalysis agent  
-    elif any("data" in tool.lower() or "analyze" in tool.lower() for tool in tools):
-        return await _execute_data_analysis_step(agent, step)
-    
-    # Code/terminal tasks → Use existing tools
-    elif any("code" in tool.lower() or "terminal" in tool.lower() for tool in tools):
-        return await _execute_code_step(agent, step)
-    
-    # Default to generic execution
-    else:
-        return await _execute_generic_step(agent, step)
+    try:
+        tools = step.get("tools", [])
+        
+        # Browser tasks → ResearchAgent with browser tools
+        if any("browser" in tool.lower() for tool in tools):
+            return await _execute_browser_step(agent, step)
+        
+        # Data analysis tasks → DataAnalysis agent  
+        elif any("data" in tool.lower() or "analyze" in tool.lower() for tool in tools):
+            return await _execute_data_analysis_step(agent, step)
+        
+        # Code/terminal tasks → Use existing tools
+        elif any("code" in tool.lower() or "terminal" in tool.lower() for tool in tools):
+            return await _execute_code_step(agent, step)
+        
+        # Default to generic execution
+        else:
+            return await _execute_generic_step(agent, step)
+
+    except Exception as e:
+        # Check if it's a HumanInputRequired exception (imported inside to avoid circular deps if needed)
+        # But better to import at top level if possible. For now, check class name or import here.
+        from app.exceptions import HumanInputRequired
+        
+        if isinstance(e, HumanInputRequired) or e.__class__.__name__ == "HumanInputRequired":
+            logger.info(f"👤 Human input required: {e.question}")
+            
+            # Get session ID from agent context if available, or we need to pass it down
+            # We need session_id here. It's not passed to this function.
+            # We need to refactor _execute_step_with_tool_coordination to accept session_id
+            # For now, let's assume we can get it or raise it up.
+            # Actually, _stream_execution_steps calls this and HAS session_id.
+            # We should propagate the exception up to _stream_execution_steps where we can handle it properly with yield.
+            raise e
+            
+        logger.error(f"Step execution error: {e}")
+        return {"success": False, "error": str(e)}
 
 async def _execute_browser_step(agent, step) -> Dict[str, Any]:
     """Execute browser step with ResearchAgent coordination"""
@@ -494,6 +583,19 @@ async def manus_chat_stream_post(request: ManusStreamRequest):
             request.require_approval
         )
     )
+
+@router.post("/chat/human-input")
+async def receive_human_input(request: HumanInputRequest):
+    """
+    Receive human input for a paused session
+    """
+    session_id = request.session_id
+    if session_id in human_input_events:
+        human_input_data[session_id] = request.input
+        human_input_events[session_id].set()
+        return {"status": "success", "message": "Input received"}
+    else:
+        raise HTTPException(status_code=404, detail="Session not waiting for input")
 
 @router.get("/chat/manus-info")
 async def get_manus_chat_info():

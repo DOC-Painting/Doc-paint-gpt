@@ -2,22 +2,23 @@ import asyncio
 import json
 from typing import Any, Dict, List, Optional
 
+import re
 import requests
 from bs4 import BeautifulSoup
+from metagpt.const import SERPER_API_KEY
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from tenacity import retry, stop_after_attempt, wait_exponential
 
+from app.cache.research_cache import get_research_cache
 from app.config import config
 from app.logger import logger
+from app import llm
 from app.tool.base import BaseTool, ToolResult
-from app.tool.search import (
-    BaiduSearchEngine,
-    BingSearchEngine,
-    DuckDuckGoSearchEngine,
-    GoogleSearchEngine,
-    WebSearchEngine,
-)
-from app.tool.search.base import SearchItem
+from app.tool.search.baidu_search import BaiduSearchEngine
+from app.tool.search.bing_search import BingSearchEngine
+from app.tool.search.duckduckgo_search import DuckDuckGoSearchEngine
+from app.tool.search.google_search import GoogleSearchEngine
+from app.tool.search.base import SearchItem, WebSearchEngine
 
 
 class SearchResult(BaseModel):
@@ -168,6 +169,7 @@ class WebContentFetcher:
         Returns:
             Extracted text content or None if fetching fails
         """
+
         headers = {
             "WebSearch": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
         }
@@ -334,6 +336,17 @@ class WebSearch(BaseTool):
 
         search_params = {"lang": lang, "country": country}
 
+        # Check Redis cache first
+        cache = get_research_cache()
+        cache_key_params = {"num_results": num_results, "lang": lang, "country": country, "fetch_content": fetch_content}
+        cached_response = await cache.get_cached_search(query, search_engine="unified")
+        
+        if cached_response:
+            logger.info(f"🎯 Using cached search results for: {query[:50]}...")
+            return SearchResponse(**cached_response)
+        
+        logger.debug(f"❌ No cached results for: {query[:50]}..., performing fresh search")
+
         # Try searching with retries when all engines fail
         for retry_count in range(max_retries + 1):
             results = await self._try_all_engines(query, num_results, search_params)
@@ -344,7 +357,7 @@ class WebSearch(BaseTool):
                     results = await self._fetch_content_for_results(results)
 
                 # Return a successful structured response
-                return SearchResponse(
+                response = SearchResponse(
                     status="success",
                     query=query,
                     results=results,
@@ -354,6 +367,20 @@ class WebSearch(BaseTool):
                         country=country,
                     ),
                 )
+                
+                # Cache successful search results (7 days TTL)
+                try:
+                    await cache.cache_search_results(
+                        query=query,
+                        results=response.model_dump(),
+                        search_engine="unified",
+                        ttl=3600 * 24 * 7  # 7 days
+                    )
+                    logger.info(f"💾 Cached search results for: {query[:50]}...")
+                except Exception as e:
+                    logger.warning(f"Failed to cache search results: {e}")
+                
+                return response
 
             if retry_count < max_retries:
                 # All engines failed, wait and retry
@@ -366,10 +393,27 @@ class WebSearch(BaseTool):
                     f"All search engines failed after {max_retries} retries. Giving up."
                 )
 
+        # Try YouTube fallback
+        logger.info("⚠️ All HTTP engines failed. Attempting YouTube search fallback...")
+        try:
+            youtube_results = await self._perform_youtube_fallback(query, num_results)
+            if youtube_results:
+                return SearchResponse(
+                    query=query,
+                    results=youtube_results,
+                    metadata=SearchMetadata(
+                        total_results=len(youtube_results),
+                        language=lang,
+                        country=country,
+                    ),
+                )
+        except Exception as e:
+            logger.error(f"YouTube fallback failed: {e}")
+
         # Return an error response
         return SearchResponse(
             query=query,
-            error=f"All search engines failed after {max_retries + 1} attempts",
+            error=f"All search engines (including YouTube fallback) failed after {max_retries + 1} attempts",
         )
 
     async def _try_all_engines(
@@ -492,7 +536,68 @@ class WebSearch(BaseTool):
             ),
         )
 
-
+    async def _perform_youtube_fallback(self, query: str, num_results: int) -> List[SearchResult]:
+        """Fallback to YouTube search and transcript extraction."""
+        from app.youtube_search_helper import search_youtube
+        from youtube_transcript_api import YouTubeTranscriptApi, TranscriptsDisabled, NoTranscriptFound
+        
+        # 1. Search YouTube (visually/API)
+        yt_result = await search_youtube(query, max_results=num_results)
+        
+        if not yt_result.success or not yt_result.results:
+            return []
+            
+        results = []
+        for item in yt_result.results:
+            video_id = item.get("video_id")
+            if not video_id:
+                continue
+                
+            # 2. Fetch Transcript
+            transcript_text = ""
+            try:
+                # Run synchronous API in executor
+                transcript_list = await asyncio.get_event_loop().run_in_executor(
+                    None, lambda: YouTubeTranscriptApi.list_transcripts(video_id)
+                )
+                
+                # Try to find English or auto-generated
+                transcript = None
+                try:
+                    transcript = transcript_list.find_transcript(['en'])
+                except:
+                    try:
+                        transcript = transcript_list.find_generated_transcript(['en'])
+                    except:
+                        # Take any available
+                        for t in transcript_list:
+                            transcript = t
+                            break
+                
+                if transcript:
+                    data = await asyncio.get_event_loop().run_in_executor(
+                        None, lambda: transcript.fetch()
+                    )
+                    # Format: "text"
+                    transcript_text = " ".join([d['text'] for d in data])
+                
+            except (TranscriptsDisabled, NoTranscriptFound):
+                transcript_text = "No transcript available."
+            except Exception as e:
+                logger.warning(f"Failed to get transcript for {video_id}: {e}")
+                transcript_text = "Transcript fetch failed."
+            
+            # 3. Create SearchResult
+            results.append(SearchResult(
+                position=len(results) + 1,
+                title=f"[YouTube] {item.get('title')}",
+                url=item.get('url'),
+                description=item.get('description') or "",
+                raw_content=transcript_text,
+                source="youtube_transcript"
+            ))
+            
+        return results
 if __name__ == "__main__":
     web_search = WebSearch()
     search_response = asyncio.run(

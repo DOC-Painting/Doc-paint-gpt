@@ -106,147 +106,198 @@ class Crawl4aiTool(BaseTool):
                 CacheMode,
                 CrawlerRunConfig,
             )
+            from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
 
-            # Configure browser settings
-            browser_config = BrowserConfig(
-                headless=True,
-                verbose=False,
-                browser_type="chromium",
-                ignore_https_errors=True,
-                java_script_enabled=True,
-            )
+            import requests
 
-            # Configure crawler settings
-            run_config = CrawlerRunConfig(
-                cache_mode=CacheMode.BYPASS if bypass_cache else CacheMode.ENABLED,
-                word_count_threshold=word_count_threshold,
-                process_iframes=True,
-                remove_overlay_elements=True,
-                excluded_tags=["script", "style"],
-                page_timeout=timeout * 1000,  # Convert to milliseconds
-                verbose=False,
-                wait_until="domcontentloaded",
-            )
-
-            results = []
-            successful_count = 0
-            failed_count = 0
-
-            # Process each URL
-            async with AsyncWebCrawler(config=browser_config) as crawler:
-                for url in valid_urls:
-                    try:
-                        logger.info(f"🕷️ Crawling URL: {url}")
-                        start_time = asyncio.get_event_loop().time()
-
-                        result = await crawler.arun(url=url, config=run_config)
-
-                        end_time = asyncio.get_event_loop().time()
-                        execution_time = end_time - start_time
-
-                        if result.success:
-                            # Count words in markdown
-                            word_count = 0
-                            if hasattr(result, "markdown") and result.markdown:
-                                word_count = len(result.markdown.split())
-
-                            # Count links
-                            links_count = 0
-                            if hasattr(result, "links") and result.links:
-                                internal_links = result.links.get("internal", [])
-                                external_links = result.links.get("external", [])
-                                links_count = len(internal_links) + len(external_links)
-
-                            # Count images
-                            images_count = 0
-                            if hasattr(result, "media") and result.media:
-                                images = result.media.get("images", [])
-                                images_count = len(images)
-
+            # Use the shared browser service to find the existing browser instance
+            from app.browser_service import get_browser_service
+            browser_service = get_browser_service()
+            
+            # Acquire usage lock to prevent conflict with BrowserUseTool
+            logger.info("⏳ Waiting for browser usage lock...")
+            await browser_service.usage_lock.acquire()
+            logger.info("🔒 Browser usage lock acquired")
+            try:
+                # Try to get the existing CDP endpoint
+                cdp_url = await browser_service.get_cdp_endpoint()
+            
+                if cdp_url:
+                    logger.info(f"🔗 Using shared browser session at {cdp_url}")
+                    browser_config = BrowserConfig(
+                        browser_type="chromium",
+                        cdp_url=cdp_url,  # Connect to existing browser
+                        headless=False,   # Must match the running browser
+                        verbose=False,
+                        ignore_https_errors=True,
+                        java_script_enabled=True,
+                    )
+                else:
+                    logger.info("🚀 No shared browser found, spawning new instance")
+                    browser_config = BrowserConfig(
+                        headless=True,
+                        verbose=False,
+                        browser_type="chromium",
+                        ignore_https_errors=True,
+                        java_script_enabled=True,
+                    )
+    
+                # Configure markdown generator for LLM optimization
+                md_generator = DefaultMarkdownGenerator(
+                    options={
+                        "ignore_links": False,  # Keep links for navigation
+                        "ignore_images": True,  # Reduce token usage/noise
+                        "escape_html": True,    # Clean output
+                    }
+                )
+    
+                # Configure crawler settings
+                run_config = CrawlerRunConfig(
+                    cache_mode=CacheMode.BYPASS if bypass_cache else CacheMode.ENABLED,
+                    word_count_threshold=word_count_threshold,
+                    process_iframes=True,
+                    remove_overlay_elements=True,
+                    excluded_tags=["script", "style"],
+                    page_timeout=timeout * 1000,  # Convert to milliseconds
+                    verbose=False,
+                    wait_until="domcontentloaded",
+                    markdown_generator=md_generator,
+                )
+    
+                results = []
+                successful_count = 0
+                failed_count = 0
+    
+                # Process each URL
+                # CRITICAL: Use persistent crawler connection to avoid closing shared browser
+                crawler = AsyncWebCrawler(config=browser_config)
+                try:
+                    await crawler.__aenter__()
+                    logger.info("🔗 Crawler connected to shared browser - Sidecar mode active")
+                    
+                    for url in valid_urls:
+                        try:
+                            logger.info(f"🕷️ Crawling URL: {url}")
+                            start_time = asyncio.get_event_loop().time()
+    
+                            result = await crawler.arun(url=url, config=run_config)
+    
+                            end_time = asyncio.get_event_loop().time()
+                            execution_time = end_time - start_time
+    
+                            if result.success:
+                                # Count words in markdown
+                                word_count = 0
+                                if hasattr(result, "markdown") and result.markdown:
+                                    word_count = len(result.markdown.split())
+    
+                                # Count links
+                                links_count = 0
+                                if hasattr(result, "links") and result.links:
+                                    internal_links = result.links.get("internal", [])
+                                    external_links = result.links.get("external", [])
+                                    links_count = len(internal_links) + len(external_links)
+    
+                                # Count images
+                                images_count = 0
+                                if hasattr(result, "media") and result.media:
+                                    images = result.media.get("images", [])
+                                    images_count = len(images)
+    
+                                results.append(
+                                    {
+                                        "url": url,
+                                        "success": True,
+                                        "status_code": getattr(result, "status_code", 200),
+                                        "title": result.metadata.get("title")
+                                        if result.metadata
+                                        else None,
+                                        "markdown": result.markdown
+                                        if hasattr(result, "markdown")
+                                        else None,
+                                        "word_count": word_count,
+                                        "links_count": links_count,
+                                        "images_count": images_count,
+                                        "execution_time": execution_time,
+                                    }
+                                )
+                                successful_count += 1
+                                logger.info(
+                                    f"✅ Successfully crawled {url} in {execution_time:.2f}s"
+                                )
+    
+                            else:
+                                results.append(
+                                    {
+                                        "url": url,
+                                        "success": False,
+                                        "error_message": getattr(
+                                            result, "error_message", "Unknown error"
+                                        ),
+                                        "execution_time": execution_time,
+                                    }
+                                )
+                                failed_count += 1
+                                logger.warning(f"❌ Failed to crawl {url}")
+    
+                        except Exception as e:
+                            error_msg = f"Error crawling {url}: {str(e)}"
+                            logger.error(error_msg)
                             results.append(
-                                {
-                                    "url": url,
-                                    "success": True,
-                                    "status_code": getattr(result, "status_code", 200),
-                                    "title": result.metadata.get("title")
-                                    if result.metadata
-                                    else None,
-                                    "markdown": result.markdown
-                                    if hasattr(result, "markdown")
-                                    else None,
-                                    "word_count": word_count,
-                                    "links_count": links_count,
-                                    "images_count": images_count,
-                                    "execution_time": execution_time,
-                                }
-                            )
-                            successful_count += 1
-                            logger.info(
-                                f"✅ Successfully crawled {url} in {execution_time:.2f}s"
-                            )
-
-                        else:
-                            results.append(
-                                {
-                                    "url": url,
-                                    "success": False,
-                                    "error_message": getattr(
-                                        result, "error_message", "Unknown error"
-                                    ),
-                                    "execution_time": execution_time,
-                                }
+                                {"url": url, "success": False, "error_message": error_msg}
                             )
                             failed_count += 1
-                            logger.warning(f"❌ Failed to crawl {url}")
-
-                    except Exception as e:
-                        error_msg = f"Error crawling {url}: {str(e)}"
-                        logger.error(error_msg)
-                        results.append(
-                            {"url": url, "success": False, "error_message": error_msg}
-                        )
-                        failed_count += 1
-
-            # Format output
-            output_lines = [f"🕷️ Crawl4AI Results Summary:"]
-            output_lines.append(f"📊 Total URLs: {len(valid_urls)}")
-            output_lines.append(f"✅ Successful: {successful_count}")
-            output_lines.append(f"❌ Failed: {failed_count}")
-            output_lines.append("")
-
-            for i, result in enumerate(results, 1):
-                output_lines.append(f"{i}. {result['url']}")
-
-                if result["success"]:
-                    output_lines.append(
-                        f"   ✅ Status: Success (HTTP {result.get('status_code', 'N/A')})"
-                    )
-                    if result.get("title"):
-                        output_lines.append(f"   📄 Title: {result['title']}")
-
-                    if result.get("markdown"):
-                        # Show first 300 characters of markdown content
-                        content_preview = result["markdown"]
-                        if len(result["markdown"]) > 300:
-                            content_preview += "..."
-                        output_lines.append(f"   📝 Content: {content_preview}")
-
-                    output_lines.append(
-                        f"   📊 Stats: {result.get('word_count', 0)} words, {result.get('links_count', 0)} links, {result.get('images_count', 0)} images"
-                    )
-
-                    if result.get("execution_time"):
-                        output_lines.append(
-                            f"   ⏱️ Time: {result['execution_time']:.2f}s"
-                        )
-                else:
-                    output_lines.append(f"   ❌ Status: Failed")
-                    if result.get("error_message"):
-                        output_lines.append(f"   🚫 Error: {result['error_message']}")
-
+                finally:
+                    # CRITICAL: Only close the crawler, NOT the shared browser
+                    try:
+                        await crawler.__aexit__(None, None, None)
+                    except Exception as close_error:
+                        logger.warning(f"⚠️ Crawler cleanup warning: {close_error}")
+    
+                # Format output
+                output_lines = [f"🕷️ Crawl4AI Results Summary:"]
+                output_lines.append(f"📊 Total URLs: {len(valid_urls)}")
+                output_lines.append(f"✅ Successful: {successful_count}")
+                output_lines.append(f"❌ Failed: {failed_count}")
                 output_lines.append("")
+    
+                for i, result in enumerate(results, 1):
+                    output_lines.append(f"{i}. {result['url']}")
+    
+                    if result["success"]:
+                        output_lines.append(
+                            f"   ✅ Status: Success (HTTP {result.get('status_code', 'N/A')})"
+                        )
+                        if result.get("title"):
+                            output_lines.append(f"   📄 Title: {result['title']}")
+    
+                        if result.get("markdown"):
+                            # Show first 300 characters of markdown content
+                            content_preview = result["markdown"]
+                            if len(result["markdown"]) > 300:
+                                content_preview += "..."
+                            output_lines.append(f"   📝 Content: {content_preview}")
+    
+                        output_lines.append(
+                            f"   📊 Stats: {result.get('word_count', 0)} words, {result.get('links_count', 0)} links, {result.get('images_count', 0)} images"
+                        )
+    
+                        if result.get("execution_time"):
+                            output_lines.append(
+                                f"   ⏱️ Time: {result['execution_time']:.2f}s"
+                            )
+                    else:
+                        output_lines.append(f"   ❌ Status: Failed")
+                        if result.get("error_message"):
+                            output_lines.append(f"   🚫 Error: {result['error_message']}")
+    
+                    output_lines.append("")
+    
+                return ToolResult(output="\n".join(output_lines))
 
-            return ToolResult(output="\n".join(output_lines))
+            finally:
+                if 'browser_service' in locals() and browser_service.usage_lock.locked():
+                    browser_service.usage_lock.release()
 
         except ImportError:
             error_msg = "Crawl4AI is not installed. Please install it with: pip install crawl4ai"
@@ -255,6 +306,8 @@ class Crawl4aiTool(BaseTool):
         except Exception as e:
             error_msg = f"Crawl4AI execution failed: {str(e)}"
             logger.error(error_msg)
+            # Log the specific error type for debugging browser crashes
+            logger.error(f"🔍 Crawl4AI error type: {type(e).__name__}")
             return ToolResult(error=error_msg)
 
     def _is_valid_url(self, url: str) -> bool:

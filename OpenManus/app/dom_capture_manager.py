@@ -1,6 +1,13 @@
 """
-DOM Capture Manager - Automatic content extraction with size limits
-Wraps extract_content, applies 500KB cap, compression, and metadata tagging
+DOM Capture Manager - Automatic DOM snapshot with size limits.
+
+Captures HTML directly from the live page via Playwright, then applies a ~500KB
+cap, optional compression, and metadata tagging for evidence and telemetry.
+
+This is a lightweight DOM snapshot mechanism used alongside screenshots and
+metrics. It does **not** use the deprecated `browser_use` `extract_content`
+action, and it is not a replacement for the primary text-extraction path,
+which is handled by the dedicated `crawl4ai` tool (and `fetch` as fallback).
 """
 
 import asyncio
@@ -99,7 +106,7 @@ class DOMCaptureManager:
                 component="dom_capture_manager",
                 metadata={
                     "truncated": truncated,
-                    "compressed": compressed_data is not None,
+                    "compressed": bool(compressed_data),
                     "compression_ratio": len(compressed_data) / size_bytes if compressed_data else None
                 }
             )
@@ -287,8 +294,3 @@ def get_dom_capture_manager() -> DOMCaptureManager:
     if _dom_capture_manager is None:
         _dom_capture_manager = DOMCaptureManager()
     return _dom_capture_manager
-
-
-# Import required for text processing
-import re
-import asyncio

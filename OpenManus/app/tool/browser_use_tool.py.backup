@@ -1,0 +1,651 @@
+"""
+Browser Use Tool - The "Hands" of the Agent.
+Wraps the high-level BrowserService to provide a standard Tool interface for the LLM.
+Ensures all actions flow through the centralized BrowserService for consistency.
+"""
+
+import asyncio
+import base64
+import json
+import time
+import traceback
+from typing import Generic, Optional, TypeVar, Any
+
+from pydantic import Field, field_validator
+from pydantic_core.core_schema import ValidationInfo
+
+from app.config import config
+from app.llm import LLM
+from app.tool.base import BaseTool, ToolResult
+from app.browser_service import get_browser_service  # <--- The Unified Brain
+from app.utils.logger import logger
+
+
+_BROWSER_DESCRIPTION = """\
+A powerful browser automation tool that allows interaction with web pages through various actions.
+* This tool provides commands for controlling a browser session, navigating web pages, and extracting information
+* It maintains state across calls, keeping the browser session alive until explicitly closed
+* Use this when you need to browse websites, fill forms, click buttons, extract content, or perform web searches
+
+Key capabilities include:
+* Navigation: Go to specific URLs, go back, search the web, or refresh pages
+* Interaction: Click elements (using Rango numbers), input text, select from dropdowns, send keyboard commands
+* Scrolling: Scroll up/down by pixel amount or scroll to specific text
+* Content extraction: Extract and analyze content from web pages based on specific goals
+* Tab management: Switch between tabs, open new tabs, or close tabs
+
+CRITICAL: When using 'index' for 'click_element' or 'input_text', REFER TO THE NUMBERED BADGES (e.g., [1], [2]) visible in the screenshot.
+"""
+
+Context = TypeVar("Context")
+
+
+# ============================================================================
+# SINGLETON PATTERN - Prevent multiple browser instances
+# ============================================================================
+
+_browser_use_tool_instance: Optional['BrowserUseTool'] = None
+_instance_creation_count = 0
+_instance_requests: list = []
+
+
+def get_browser_use_tool(caller: str = None) -> 'BrowserUseTool':
+    """
+    Get or create the singleton BrowserUseTool instance.
+    
+    This ensures all API endpoints use the SAME browser instance,
+    preventing CDP connection conflicts and browser state corruption.
+    
+    Args:
+        caller: Optional identifier for debugging (auto-detected if not provided)
+    
+    Returns:
+        The singleton BrowserUseTool instance
+    """
+    global _browser_use_tool_instance, _instance_creation_count, _instance_requests
+    
+    # Auto-detect caller from stack trace
+    if caller is None:
+        stack = traceback.extract_stack()
+        if len(stack) >= 2:
+            caller_frame = stack[-2]
+            caller = f"{caller_frame.filename.split('/')[-1]}:{caller_frame.lineno}"
+    
+    _instance_creation_count += 1
+    _instance_requests.append({
+        'request_num': _instance_creation_count,
+        'caller': caller,
+        'timestamp': time.time()
+    })
+    
+    if _browser_use_tool_instance is None:
+        logger.info(
+            f"🆕 Creating NEW BrowserUseTool singleton instance "
+            f"(request #{_instance_creation_count} from {caller})"
+        )
+        _browser_use_tool_instance = BrowserUseTool()
+        logger.info("✅ BrowserUseTool singleton created and cached")
+    else:
+        logger.info(
+            f"♻️ Reusing EXISTING BrowserUseTool singleton "
+            f"(request #{_instance_creation_count} from {caller})"
+        )
+        
+        # Log stats every 10 requests
+        if _instance_creation_count % 10 == 0:
+            logger.info(
+                f"📊 Singleton stats: {_instance_creation_count} total requests, "
+                f"avoided {_instance_creation_count - 1} duplicate instances"
+            )
+    
+    return _browser_use_tool_instance
+
+
+def get_singleton_stats() -> dict:
+    """
+    Get statistics about singleton usage for debugging.
+    
+    Returns:
+        Dict with total requests, instances created/avoided, and recent callers
+    """
+    return {
+        'total_requests': _instance_creation_count,
+        'instances_created': 1 if _browser_use_tool_instance else 0,
+        'instances_avoided': max(0, _instance_creation_count - 1),
+        'recent_callers': _instance_requests[-10:] if _instance_requests else []
+    }
+
+
+# ============================================================================
+
+
+class BrowserUseTool(BaseTool, Generic[Context]):
+    name: str = "browser_use"
+    description: str = _BROWSER_DESCRIPTION
+    parameters: dict = {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": [
+                    "go_to_url",
+                    "click_element",
+                    "input_text",
+                    "scroll_down",
+                    "scroll_up",
+                    "scroll_to_text",
+                    "send_keys",
+                    "get_dropdown_options",
+                    "select_dropdown_option",
+                    "go_back",
+                    "web_search",
+                    "wait",
+                    "extract_content",
+                    "switch_tab",
+                    "open_tab",
+                    "close_tab",
+                    "execute_js",
+                ],
+                "description": "The browser action to perform",
+            },
+            "url": {
+                "type": "string",
+                "description": "URL for 'go_to_url' or 'open_tab' actions",
+            },
+            "index": {
+                "type": "integer",
+                "description": "Element index for 'click_element', 'input_text', 'get_dropdown_options', or 'select_dropdown_option' actions",
+            },
+            "text": {
+                "type": "string",
+                "description": "Text for 'input_text', 'scroll_to_text', or 'select_dropdown_option' actions",
+            },
+            "scroll_amount": {
+                "type": "integer",
+                "description": "Pixels to scroll (positive for down, negative for up) for 'scroll_down' or 'scroll_up' actions",
+            },
+            "tab_id": {
+                "type": "integer",
+                "description": "Tab ID for 'switch_tab' action",
+            },
+            "query": {
+                "type": "string",
+                "description": "Search query for 'web_search' action",
+            },
+            "goal": {
+                "type": "string",
+                "description": "Extraction goal for 'extract_content' action",
+            },
+            "keys": {
+                "type": "string",
+                "description": "Keys to send for 'send_keys' action",
+            },
+            "seconds": {
+                "type": "integer",
+                "description": "Seconds to wait for 'wait' action",
+            },
+            "js_code": {
+                "type": "string",
+                "description": "JavaScript code to execute for 'execute_js' action. Returns the result of the JS execution.",
+            },
+        },
+        "required": ["action"],
+        "dependencies": {
+            "go_to_url": ["url"],
+            "click_element": ["index"],
+            "input_text": ["index", "text"],
+            "switch_tab": ["tab_id"],
+            "open_tab": ["url"],
+            "scroll_down": ["scroll_amount"],
+            "scroll_up": ["scroll_amount"],
+            "scroll_to_text": ["text"],
+            "send_keys": ["keys"],
+            "get_dropdown_options": ["index"],
+            "select_dropdown_option": ["index", "text"],
+            "go_back": [],
+            "web_search": ["query"],
+            "wait": ["seconds"],
+            "extract_content": ["goal"],
+            "execute_js": ["js_code"],
+        },
+    }
+
+    lock: asyncio.Lock = Field(default_factory=asyncio.Lock)
+    # We delegate state to BrowserService, so no local browser/context fields needed here
+    
+    tool_context: Optional[Context] = Field(default=None, exclude=True)
+    llm: Optional[LLM] = Field(default_factory=lambda: LLM(config_name="browser"))
+
+    @field_validator("parameters", mode="before")
+    def validate_parameters(cls, v: dict, info: ValidationInfo) -> dict:
+        if not v:
+            raise ValueError("Parameters cannot be empty")
+        return v
+
+
+    async def execute(
+        self,
+        action: str,
+        url: Optional[str] = None,
+        index: Optional[int] = None,
+        text: Optional[str] = None,
+        scroll_amount: Optional[int] = None,
+        tab_id: Optional[int] = None,
+        query: Optional[str] = None,
+        goal: Optional[str] = None,
+        keys: Optional[str] = None,
+        seconds: Optional[int] = None,
+        js_code: Optional[str] = None,
+        **kwargs,
+    ) -> ToolResult:
+        """
+        Execute a specified browser action with queue visibility.
+
+        Args:
+            action: The browser action to perform
+            url: URL for navigation or new tab
+            index: Element index for click or input actions
+            text: Text for input action or search query
+            scroll_amount: Pixels to scroll for scroll action
+            tab_id: Tab ID for switch_tab action
+            query: Search query for Google search
+            goal: Extraction goal for content extraction
+            keys: Keys to send for keyboard actions
+            seconds: Seconds to wait
+            **kwargs: Additional arguments
+
+        Returns:
+            ToolResult with the action's output or error
+        """
+        # Check if we need to wait for the lock
+        queue_start_time = time.time()
+        if self.lock.locked():
+            logger.info(f"⏳ Action queued: {action} (waiting for browser to be free)")
+        
+        async with self.lock:
+            wait_time = time.time() - queue_start_time
+            if wait_time > 0.1:  # Only log if waited more than 100ms
+                logger.info(f"🔓 Lock acquired: {action} (waited {wait_time:.2f}s)")
+            else:
+                logger.info(f"🔓 Lock acquired: {action} (no wait)")
+            try:
+                context = await self._ensure_browser_initialized()
+
+                # Get max content length from config
+                max_content_length = getattr(
+                    config.browser_config, "max_content_length", 2000
+                )
+
+                # Navigation actions
+                if action == "go_to_url":
+                    if not url:
+                        return ToolResult(
+                            error="URL is required for 'go_to_url' action"
+                        )
+                    page = await context.get_current_page()
+                    await page.goto(url)
+                    await page.wait_for_load_state()
+                    return ToolResult(output=f"Navigated to {url}")
+
+                elif action == "go_back":
+                    await context.go_back()
+                    return ToolResult(output="Navigated back")
+
+                elif action == "refresh":
+                    await context.refresh_page()
+                    return ToolResult(output="Refreshed current page")
+
+                elif action == "web_search":
+                    if not query:
+                        return ToolResult(
+                            error="Query is required for 'web_search' action"
+                        )
+                    # Execute the web search and return results directly without browser navigation
+                    search_response = await self.web_search_tool.execute(
+                        query=query, fetch_content=True, num_results=1
+                    )
+                    if not search_response.results:
+                        return search_response
+
+                    # Navigate to the first search result to keep browser state aligned
+                    first_search_result = search_response.results[0]
+                    url_to_navigate = first_search_result.url
+
+                    page = await context.get_current_page()
+                    await page.goto(url_to_navigate)
+                    await page.wait_for_load_state()
+
+                    state_result = await self.get_current_state(context)
+                    if not state_result.error and state_result.output:
+                        try:
+                            search_response.browser_state = json.loads(state_result.output)
+                        except (TypeError, ValueError):
+                            search_response.browser_state = {
+                                "raw": state_result.output
+                            }
+                        search_response.screenshot_b64 = state_result.base64_image
+
+                    return search_response
+
+                # Element interaction actions
+                elif action == "click_element":
+                    if index is None:
+                        return ToolResult(
+                            error="Index is required for 'click_element' action"
+                        )
+                    element = await context.get_dom_element_by_index(index)
+                    if not element:
+                        return ToolResult(error=f"Element with index {index} not found")
+                    download_path = await context._click_element_node(element)
+                    output = f"Clicked element at index {index}"
+                    if download_path:
+                        output += f" - Downloaded file to {download_path}"
+                    return ToolResult(output=output)
+
+                elif action == "input_text":
+                    if index is None or not text:
+                        return ToolResult(
+                            error="Index and text are required for 'input_text' action"
+                        )
+                    element = await context.get_dom_element_by_index(index)
+                    if not element:
+                        return ToolResult(error=f"Element with index {index} not found")
+                    await context._input_text_element_node(element, text)
+                    return ToolResult(
+                        output=f"Input '{text}' into element at index {index}"
+                    )
+
+                elif action == "scroll_down" or action == "scroll_up":
+                    direction = 1 if action == "scroll_down" else -1
+                    amount = (
+                        scroll_amount
+                        if scroll_amount is not None
+                        else context.config.browser_window_size["height"]
+                    )
+                    await context.execute_javascript(
+                        f"window.scrollBy(0, {direction * amount});"
+                    )
+                    return ToolResult(
+                        output=f"Scrolled {'down' if direction > 0 else 'up'} by {amount} pixels"
+                    )
+
+                elif action == "scroll_to_text":
+                    if not text:
+                        return ToolResult(
+                            error="Text is required for 'scroll_to_text' action"
+                        )
+                    page = await context.get_current_page()
+                    try:
+                        locator = page.get_by_text(text, exact=False)
+                        await locator.scroll_into_view_if_needed()
+                        return ToolResult(output=f"Scrolled to text: '{text}'")
+                    except Exception as e:
+                        return ToolResult(error=f"Failed to scroll to text: {str(e)}")
+
+                elif action == "send_keys":
+                    if not keys:
+                        return ToolResult(
+                            error="Keys are required for 'send_keys' action"
+                        )
+                    page = await context.get_current_page()
+                    await page.keyboard.press(keys)
+                    return ToolResult(output=f"Sent keys: {keys}")
+
+                elif action == "get_dropdown_options":
+                    if index is None:
+                        return ToolResult(
+                            error="Index is required for 'get_dropdown_options' action"
+                        )
+                    element = await context.get_dom_element_by_index(index)
+                    if not element:
+                        return ToolResult(error=f"Element with index {index} not found")
+                    page = await context.get_current_page()
+                    options = await page.evaluate(
+                        """
+                        (xpath) => {
+                            const select = document.evaluate(xpath, document, null,
+                                XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+                            if (!select) return null;
+                            return Array.from(select.options).map(opt => ({
+                                text: opt.text,
+                                value: opt.value,
+                                index: opt.index
+                            }));
+                        }
+                    """,
+                        element.xpath,
+                    )
+                    return ToolResult(output=f"Dropdown options: {options}")
+
+                elif action == "select_dropdown_option":
+                    if index is None or not text:
+                        return ToolResult(
+                            error="Index and text are required for 'select_dropdown_option' action"
+                        )
+                    element = await context.get_dom_element_by_index(index)
+                    if not element:
+                        return ToolResult(error=f"Element with index {index} not found")
+                    page = await context.get_current_page()
+                    await page.select_option(element.xpath, label=text)
+                    return ToolResult(
+                        output=f"Selected option '{text}' from dropdown at index {index}"
+                    )
+
+                # Content extraction actions
+                elif action == "extract_content":
+                    if not goal:
+                        return ToolResult(error="Goal is required for extract_content")
+                    
+                    try:
+                        # Get browser session from context
+                        browser_session = context
+                        
+                        # Extract clean markdown (removes ads, noise, etc.)
+                        content, content_stats = await extract_clean_markdown(
+                            browser_session=browser_session, 
+                            extract_links=True
+                        )
+                        
+                        # Get current URL for context
+                        current_url = await browser_session.get_current_page_url()
+                        
+                        # Truncate if too long
+                        MAX_CHAR_LIMIT = 30000
+                        if len(content) > MAX_CHAR_LIMIT:
+                            # Truncate at paragraph break if possible
+                            paragraph_break = content.rfind('\n\n', MAX_CHAR_LIMIT - 500, MAX_CHAR_LIMIT)
+                            if paragraph_break > 0:
+                                content = content[:paragraph_break]
+                            else:
+                                content = content[:MAX_CHAR_LIMIT]
+                        
+                        # Sanitize content
+                        content = sanitize_surrogates(content)
+                        goal = sanitize_surrogates(goal)
+                        
+                        # Enhanced extraction prompt
+                        system_prompt = """You are an expert at extracting data from webpage markdown.
+
+Extract information relevant to the goal. Only use information from the page.
+If information is unavailable, state that clearly.
+Be comprehensive - include ALL relevant details."""
+
+                        prompt = f"""<query>
+{goal}
+</query>
+
+<webpage_content>
+{content}
+</webpage_content>
+
+<url>{current_url}</url>"""
+
+                        messages = [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": prompt}
+                        ]
+
+                        # Use LLM to extract with simple completion (no function calling needed)
+                        response = await self.llm.ask(messages)
+                        
+                        extracted_text = response.get("content", "No content extracted")
+                        
+                        # Format output with URL context
+                        output = f"""📄 Extracted from {current_url}
+
+Goal: {goal}
+
+{extracted_text}
+
+---
+Content stats: {content_stats.get('final_filtered_chars', 0):,} chars after filtering"""
+                        
+                        return ToolResult(output=output)
+                        
+                    except Exception as e:
+                        logger.error(f"❌ Enhanced extraction failed: {e}")
+                        return ToolResult(error=f"Content extraction failed: {str(e)}")
+
+                # Tab management actions
+                elif action == "switch_tab":
+                    if tab_id is None:
+                        return ToolResult(
+                            error="Tab ID is required for 'switch_tab' action"
+                        )
+                    await context.switch_to_tab(tab_id)
+                    page = await context.get_current_page()
+                    await page.wait_for_load_state()
+                    return ToolResult(output=f"Switched to tab {tab_id}")
+
+                elif action == "open_tab":
+                    if not url:
+                        return ToolResult(error="URL is required for 'open_tab' action")
+                    await context.create_new_tab(url)
+                    return ToolResult(output=f"Opened new tab with {url}")
+
+                elif action == "close_tab":
+                    await context.close_current_tab()
+                    return ToolResult(output="Closed current tab")
+
+                # Utility actions
+                elif action == "wait":
+                    seconds_to_wait = seconds if seconds is not None else 3
+                    await asyncio.sleep(seconds_to_wait)
+                    return ToolResult(output=f"Waited for {seconds_to_wait} seconds")
+
+                elif action == "execute_js":
+                    if not js_code:
+                        return ToolResult(
+                            error="JavaScript code is required for 'execute_js' action"
+                        )
+                    page = await context.get_current_page()
+                    try:
+                        result = await page.evaluate(js_code)
+                        return ToolResult(
+                            output=f"JavaScript executed successfully. Result: {result}"
+                        )
+                    except Exception as e:
+                        return ToolResult(error=f"JavaScript execution failed: {str(e)}")
+                    finally:
+                        logger.info(f"✅ Lock released: {action} (browser free for next request)")
+
+                else:
+                    return ToolResult(
+                        error=f"Unknown action '{action}'. Available actions: {list(self.parameters['properties']['action']['enum'])}"
+                    )
+
+            except Exception as e:
+                logger.error(f"❌ Browser action '{action}' failed: {str(e)}")
+                return ToolResult(error=f"Browser action failed: {str(e)}")
+            finally:
+                logger.info(f"✅ Lock released: {action} (browser free for next request)")
+
+    async def get_current_state(
+        self, context: Optional[BrowserContext] = None
+    ) -> ToolResult:
+        """
+        Get the current browser state as a ToolResult.
+        If context is not provided, uses self.context.
+        """
+        try:
+            # Use provided context or fall back to self.context
+            ctx = context or self.context
+            if not ctx:
+                return ToolResult(error="Browser context not initialized")
+
+            state = await ctx.get_state()
+
+            # Create a viewport_info dictionary if it doesn't exist
+            viewport_height = 0
+            if hasattr(state, "viewport_info") and state.viewport_info:
+                viewport_height = state.viewport_info.height
+            elif hasattr(ctx, "config") and hasattr(ctx.config, "browser_window_size"):
+                viewport_height = ctx.config.browser_window_size.get("height", 0)
+
+            # Take a screenshot for the state
+            page = await ctx.get_current_page()
+
+            await page.bring_to_front()
+            await page.wait_for_load_state()
+
+            screenshot = await page.screenshot(
+                full_page=True, animations="disabled", type="jpeg", quality=100
+            )
+
+            screenshot = base64.b64encode(screenshot).decode("utf-8")
+
+            # Build the state info with all required fields
+            state_info = {
+                "url": state.url,
+                "title": state.title,
+                "tabs": [tab.model_dump() for tab in state.tabs],
+                "help": "[0], [1], [2], etc., represent clickable indices corresponding to the elements listed. Clicking on these indices will navigate to or interact with the respective content behind them.",
+                "interactive_elements": (
+                    state.element_tree.clickable_elements_to_string()
+                    if state.element_tree
+                    else ""
+                ),
+                "scroll_info": {
+                    "pixels_above": getattr(state, "pixels_above", 0),
+                    "pixels_below": getattr(state, "pixels_below", 0),
+                    "total_height": getattr(state, "pixels_above", 0)
+                    + getattr(state, "pixels_below", 0)
+                    + viewport_height,
+                },
+                "viewport_height": viewport_height,
+            }
+
+            return ToolResult(
+                output=json.dumps(state_info, indent=4, ensure_ascii=False),
+                base64_image=screenshot,
+            )
+        except Exception as e:
+            return ToolResult(error=f"Failed to get browser state: {str(e)}")
+
+    async def cleanup(self):
+        """Clean up browser resources."""
+        async with self.lock:
+            if self.context is not None:
+                await self.context.close()
+                self.context = None
+                self.dom_service = None
+            if self.browser is not None:
+                await self.browser.close()
+                self.browser = None
+
+    def __del__(self):
+        """Ensure cleanup when object is destroyed."""
+        if self.browser is not None or self.context is not None:
+            try:
+                asyncio.run(self.cleanup())
+            except RuntimeError:
+                loop = asyncio.new_event_loop()
+                loop.run_until_complete(self.cleanup())
+                loop.close()
+
+    @classmethod
+    def create_with_context(cls, context: Context) -> "BrowserUseTool[Context]":
+        """Factory method to create a BrowserUseTool with a specific context."""
+        tool = cls()
+        tool.tool_context = context
+        return tool

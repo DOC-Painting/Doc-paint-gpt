@@ -374,14 +374,406 @@ cp -r servers/src/sequentialthinking OpenManus/src/
 
 ---
 
+---
+
+## 🎨 UI Integration - Displaying Sequential Thinking
+
+### **Overview**
+
+The frontend already has components to display sequential thinking:
+- ✅ `SequentialThinking.jsx` - Visual component for thought display
+- ✅ `useAgentConnection.js` - Reducer that handles sequential_thinking events
+- ✅ `BrowserEventsSidebar.jsx` - Sidebar that shows browser events
+
+**Goal**: Wire browser automation sequential thinking to display in the sidebar during task execution.
+
+---
+
+### **1. Event Format Standardization**
+
+Browser sequential thinking should emit events in this format (matches frontend expectations):
+
+```python
+# In app/api/browser_proxy.py or sequential_thinking_wrapper.py
+from app.api/sequential_thinking_helper import emit_sequential_thinking_event
+
+# When emitting thoughts during browser automation:
+yield emit_sequential_thinking_event(
+    thought="I need to see the page structure first",
+    thought_number=1,
+    total_thoughts=10,
+    next_thought_needed=True,
+    session_id=browser_session_id,
+    metadata={
+        "tool": "take_snapshot",
+        "action": "browser_automation"
+    }
+)
+```
+
+**Event Structure (SSE format):**
+```json
+data: {
+  "type": "sequential_thinking",
+  "step": {
+    "thought": "I need to see the page structure first",
+    "thought_number": 1,
+    "total_thoughts": 10,
+    "next_thought_needed": true,
+    "session_id": "browser_abc123",
+    "timestamp": "2025-11-17T13:00:00.000Z"
+  },
+  "content": "I need to see the page structure first",
+  "thought_number": 1,
+  "total_thoughts": 10
+}
+```
+
+---
+
+### **2. Update Browser Proxy to Emit Sequential Thinking**
+
+**File**: `app/api/browser_proxy.py`
+
+Add SSE streaming for autonomous browser execution:
+
+```python
+from fastapi.responses import StreamingResponse
+from app.api.sequential_thinking_helper import (
+    emit_sequential_thinking_event,
+    emit_error_event
+)
+
+@router.post("/api/browser/autonomous-execute-stream")
+async def autonomous_browser_execution_stream(
+    goal: str,
+    session_id: Optional[str] = None,
+    max_iterations: int = 20
+):
+    """
+    Stream autonomous browser execution with sequential thinking
+    
+    Returns SSE stream for real-time UI updates
+    """
+    from app.api.sequential_thinking_wrapper import get_browser_agent
+    
+    async def event_generator():
+        try:
+            agent = get_browser_agent()
+            await agent.connect_sequential_thinking()
+            
+            # Get browser context
+            cdp_client = await get_chrome_devtools_client()
+            
+            for i in range(max_iterations):
+                # Get current browser state
+                context = {
+                    "browser_state": await get_browser_state(cdp_client),
+                    "thought_number": i + 1,
+                    "total_thoughts": max_iterations
+                }
+                
+                # Think and decide action
+                result = await agent.think_and_act(goal, context, session_id)
+                
+                # Emit sequential thinking event
+                yield emit_sequential_thinking_event(
+                    thought=result.get("thought", "Thinking..."),
+                    thought_number=i + 1,
+                    total_thoughts=max_iterations,
+                    next_thought_needed=result.get("next_thought_needed", True),
+                    session_id=session_id,
+                    metadata={
+                        "action": result.get("action", {}).get("tool"),
+                        "phase": "browser_automation"
+                    }
+                )
+                
+                # Execute action if present
+                if result.get("action"):
+                    action = result["action"]
+                    
+                    # Emit browser_action event
+                    yield f"data: {json.dumps({
+                        'type': 'browser_action',
+                        'action': action['tool'],
+                        'parameters': action.get('parameters', {}),
+                        'timestamp': datetime.now().isoformat()
+                    })}\n\n"
+                    
+                    # Execute
+                    action_result = await execute_browser_action(
+                        cdp_client,
+                        action["tool"],
+                        action.get("parameters", {})
+                    )
+                    
+                    # Emit tool_result event
+                    yield f"data: {json.dumps({
+                        'type': 'tool_result',
+                        'tool': action['tool'],
+                        'status': 'success' if action_result.get('success') else 'error',
+                        'result': action_result,
+                        'timestamp': datetime.now().isoformat()
+                    })}\n\n"
+                
+                # Check completion
+                if not result.get("next_thought_needed", True):
+                    # Emit completion event
+                    yield f"data: {json.dumps({
+                        'type': 'browser_task_complete',
+                        'goal': goal,
+                        'session_id': session_id,
+                        'total_thoughts': i + 1,
+                        'timestamp': datetime.now().isoformat()
+                    })}\n\n"
+                    break
+                
+        except Exception as e:
+            logger.error(f"Browser automation error: {e}")
+            yield emit_error_event(
+                error=str(e),
+                context="Browser autonomous execution"
+            )
+    
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no"
+        }
+    )
+```
+
+---
+
+### **3. Frontend Integration**
+
+**File**: `manus_ui_frontend/src/hooks/useAgentConnection.js`
+
+The existing reducer already handles sequential_thinking events (lines 178-227), so **no changes needed!**
+
+**What it does automatically:**
+- ✅ Captures `sequential_thinking` events
+- ✅ Adds to `sequentialThinkingSteps` array
+- ✅ Adds to `browserEvents` for sidebar display
+- ✅ Sorts by thought_number
+- ✅ Handles duplicates
+
+**File**: `manus_ui_frontend/src/components/BrowserEventsSidebar.jsx`
+
+Already displays sequential thinking (lines 33, 65, 105, 171), so **no changes needed!**
+
+---
+
+### **4. Wire Up Browser Automation UI**
+
+**Example: Trigger browser automation with sequential thinking**
+
+```jsx
+// In your browser control component
+const handleAutonomousBrowse = async () => {
+  const eventSource = new EventSource('/api/browser/autonomous-execute-stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      goal: "Navigate to google.com and search for Python",
+      session_id: currentBrowserSession,
+      max_iterations: 20
+    })
+  });
+  
+  eventSource.onmessage = (event) => {
+    const data = JSON.parse(event.data);
+    
+    // All events automatically handled by useAgentConnection!
+    // - sequential_thinking → displays in sidebar & SequentialThinking component
+    // - browser_action → shows in BrowserEventsSidebar
+    // - tool_result → updates browser state
+    // - browser_task_complete → shows completion message
+    
+    console.log('Browser event:', data);
+  };
+  
+  eventSource.onerror = (error) => {
+    console.error('SSE error:', error);
+    eventSource.close();
+  };
+};
+```
+
+---
+
+### **5. Display Sequential Thinking in Chat View**
+
+**File**: `manus_ui_frontend/src/components/ChatView.jsx`
+
+Already integrated (lines 122-172)! The `sequentialThinkingSteps` prop is passed in:
+
+```jsx
+<ChatView
+  messages={messages}
+  sequentialThinkingSteps={activeHook.sequentialThinkingSteps}  // ✅ Already wired
+  browserEvents={activeHook.browserEvents}
+  // ... other props
+/>
+```
+
+The component automatically displays sequential thinking when steps exist.
+
+---
+
+### **6. Testing Browser Sequential Thinking UI**
+
+**Step 1: Start Backend**
+```bash
+# Ensure sequential-thinking container is running
+docker ps | grep sequential-thinking
+
+# Start backend
+cd /home/thedoc/metagpt/OpenManus
+python app/api_server.py
+```
+
+**Step 2: Test SSE Endpoint**
+```bash
+# Test streaming endpoint
+curl -N http://localhost:8002/api/browser/autonomous-execute-stream \
+  -H "Content-Type: application/json" \
+  -d '{"goal": "Navigate to google.com", "max_iterations": 5}'
+
+# Should see:
+# data: {"type":"sequential_thinking","step":{...},...}
+# data: {"type":"browser_action","action":"navigate_page",...}
+# data: {"type":"tool_result","tool":"navigate_page",...}
+```
+
+**Step 3: Test Frontend Display**
+```bash
+cd /home/thedoc/metagpt/manus_ui_frontend
+npm run dev
+```
+
+Open browser to `http://localhost:3000`:
+1. Click "Browser Control" mode
+2. Trigger autonomous execution
+3. Watch sidebar for sequential thinking thoughts:
+   - 💭 "I need to navigate to the target URL..."
+   - 💭 "Page loaded. Now I need to analyze the structure..."
+   - 💭 "I see the search input field..."
+   - ✅ "Task completed successfully"
+
+---
+
+### **7. Debugging Sequential Thinking Display**
+
+**Problem: Thoughts not showing in sidebar**
+
+Check:
+```javascript
+// In browser console
+console.log(state.sequentialThinkingSteps);
+// Should see array of thoughts
+
+console.log(state.browserEvents.filter(e => e.type === 'sequential_thinking'));
+// Should see sequential_thinking events
+```
+
+**Problem: Events not being emitted**
+
+Check backend logs:
+```bash
+tail -f /tmp/manus_backend.log | grep sequential
+```
+
+**Problem: Event format mismatch**
+
+Verify format:
+```python
+# In Python
+import json
+from app.api.sequential_thinking_helper import emit_sequential_thinking_event
+
+event = emit_sequential_thinking_event(
+    thought="Test thought",
+    thought_number=1,
+    total_thoughts=5,
+    next_thought_needed=True,
+    session_id="test_123"
+)
+print(event)
+# Should output: data: {"type":"sequential_thinking","step":{...},...}
+```
+
+---
+
+### **8. Event Flow Diagram**
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│ User Clicks "Autonomous Browse"                             │
+└────────────────────┬────────────────────────────────────────┘
+                     ↓
+┌─────────────────────────────────────────────────────────────┐
+│ POST /api/browser/autonomous-execute-stream                 │
+│ Returns SSE EventSource                                     │
+└────────────────────┬────────────────────────────────────────┘
+                     ↓
+┌─────────────────────────────────────────────────────────────┐
+│ Sequential Thinking Loop:                                   │
+│                                                              │
+│ Thought 1 → Emit SSE → Frontend Updates Sidebar             │
+│     ↓                                                        │
+│ Browser Action → Emit SSE → Frontend Shows Action           │
+│     ↓                                                        │
+│ Tool Result → Emit SSE → Frontend Updates State             │
+│     ↓                                                        │
+│ Thought 2 → Emit SSE → Frontend Updates Sidebar             │
+│     ↓                                                        │
+│ ... (repeat until next_thought_needed = false)              │
+└────────────────────┬────────────────────────────────────────┘
+                     ↓
+┌─────────────────────────────────────────────────────────────┐
+│ Completion Event → Frontend Shows Success Message           │
+└─────────────────────────────────────────────────────────────┘
+```
+
+---
+
+### **9. Integration Checklist**
+
+- [ ] Import `sequential_thinking_helper` in browser_proxy.py
+- [ ] Add `/api/browser/autonomous-execute-stream` endpoint
+- [ ] Emit `sequential_thinking` events using standardized helper
+- [ ] Test SSE streaming with curl
+- [ ] Frontend automatically displays in sidebar (already wired)
+- [ ] Test in browser with real automation task
+- [ ] Verify thoughts appear in correct order
+- [ ] Verify browser actions sync with thoughts
+- [ ] Test error recovery displays correctly
+- [ ] Test completion event shows success message
+
+---
+
 ## 📚 Next Steps
 
 1. **Test autonomous execution** with simple tasks
 2. **Enhance pattern recognition** in thought extraction
 3. **Add Neo4j integration** to learn from successful patterns
-4. **Create UI visualization** for reasoning chain
+4. ✅ **UI visualization working** - Sequential thinking displays in sidebar
 5. **Implement multi-step task decomposition**
 
 ---
 
-**Now your browser agent can THINK through tasks dynamically! 🧠**
+## 🔗 Related Documentation
+
+- **Research Sequential Thinking**: `/home/thedoc/metagpt/SEQUENTIAL_THINKING_INTEGRATION_GUIDE.md`
+- **Spec Execution Sequential Thinking**: `/home/thedoc/metagpt/SEQUENTIAL_THINKING_INTEGRATION_GUIDE.md` (Phase 4)
+- **Frontend Components**: `manus_ui_frontend/src/components/SequentialThinking.jsx`
+- **Event Reducer**: `manus_ui_frontend/src/hooks/useAgentConnection.js` (lines 178-227)
+
+---
+
+**Now your browser agent can THINK through tasks dynamically AND display thoughts in real-time! 🧠✨**

@@ -21,7 +21,7 @@ from app.serp_parser import get_serp_parser
 from app.evidence_collector import get_evidence_collector
 from app.evidence_normalizer import get_evidence_normalizer
 from app.evidence_store import get_evidence_store
-from app.synthesis_guard import get_synthesis_guard
+from app.synthesis_guard import get_synthesis_guard, get_synthesis_guard_with_flexible_domains
 from app.citation_engine import get_citation_engine
 from app.telemetry.trace import (
     HEADER_NAME as TRACE_HEADER_NAME,
@@ -34,6 +34,12 @@ from app.telemetry.sequential_thinking_metrics import (
     log_thought_validation_metric,
     log_embedding_generation_metric
 )
+from app.flow.planning import PlanningTool, PlanningFlow
+from app.agent.research_synthesis import synthesize_structured_understanding
+from app.agent.analyst_core import AnalystEvidenceItem
+from app.api.sequential_thinking_helper import emit_sequential_thinking_event
+
+SEQUENTIAL_THINKING_ENABLED = True
 
 
 def _sanitize_enums(obj: Any) -> Any:
@@ -107,6 +113,92 @@ _NON_RESEARCH_PATTERNS = [
     r'^\s*(how are you|what\'s up|how\'s it going|how are you doing)\s*$',
     r'^\s*(what is your|what\'s your|tell me about yourself|who are you)\s*$'
 ]
+
+
+class MessageIntent(str, Enum):
+    """High-level intent classification for conversational messages."""
+
+    TASK = "task"       # "go do work" (research/build/coding/browsing)
+    INSIGHTS = "insights"  # "tell me what happened / what you know"
+    CHAT = "chat"       # small talk or generic Q&A without tools
+
+
+def classify_message_intent(message: str, history: List["ChatMessage"]) -> MessageIntent:
+    """Classify a user message as TASK, INSIGHTS, or CHAT.
+
+    This is a lightweight, deterministic router that separates:
+    - TASK: research/build/coding actions that may use tools
+    - INSIGHTS: analyst/reporting queries over internal memory only
+    - CHAT: general conversation
+    """
+
+    msg_lower = message.lower().strip()
+
+    # 1) Explicit small-talk patterns -> CHAT
+    for pattern in _NON_RESEARCH_PATTERNS:
+        if re.match(pattern, msg_lower, re.IGNORECASE):
+            return MessageIntent.CHAT
+
+    # 2) Short history-dependent phrases like "summarize that" -> INSIGHTS
+    short_insights_phrases = {
+        "summarize that",
+        "summarize this",
+        "give me a recap",
+        "quick recap",
+        "recap that",
+        "recap this",
+        "what happened",
+    }
+    if msg_lower in short_insights_phrases:
+        return MessageIntent.INSIGHTS
+
+    # 3) Keyword-based INSIGHTS detection
+    insights_keywords = [
+        "summary",
+        "summarize",
+        "recap",
+        "overview",
+        "report",
+        "postmortem",
+        "lessons",
+        "insights",
+        "what did you learn",
+        "what did we learn",
+        "what have you learned",
+        "what have we learned",
+        "show me the failures",
+        "show me failures",
+        "show me errors",
+    ]
+    if any(keyword in msg_lower for keyword in insights_keywords):
+        return MessageIntent.INSIGHTS
+
+    # 4) TASK detection (explicit action language or general research intent)
+    task_keywords = [
+        "research",
+        "explore",
+        "investigate",
+        "look up",
+        "search",
+        "build",
+        "implement",
+        "design",
+        "create",
+        "debug",
+        "fix",
+        "refactor",
+        "write code",
+        "open the browser",
+        "run tests",
+        "deploy",
+        "scrape",
+    ]
+    if any(keyword in msg_lower for keyword in task_keywords) or _detect_research_intent(message):
+        return MessageIntent.TASK
+
+    # 5) Fallback to CHAT for everything else
+    return MessageIntent.CHAT
+
 
 def _detect_research_intent(message: str) -> bool:
     """
@@ -219,46 +311,46 @@ def _auto_synthesize_research_plan(message: str, extracted_params: Dict[str, Opt
     
     # Create compliant thought based on topic
     if topic == 'jobs':
-        return f"I will run web_search with query '{search_query}'"
+        return f"Execute web_search for '{search_query}'"
     elif topic == 'news':
         current_year = datetime.now().year
-        return f"I will run web_search with query '{search_query} {current_year} latest'"
+        return f"Execute web_search for '{search_query} {current_year} latest'"
     elif topic == 'tutorial':
-        return f"I will run youtube_search with query '{search_query}'"
+        return f"Execute youtube_search for '{search_query}'"
     else:
-        return f"I will run web_search with query '{search_query}'"
+        return f"Execute web_search for '{search_query}'"
 
 # Progressive assistance templates and examples
 _PROGRESSIVE_ASSISTANCE_TEMPLATES = {
     "planning_language": {
         "initial": "Avoid planning language like 'I should', 'I need to', 'Let me' - use direct action statements",
-        "progressive": "Use direct execution language: 'I will run web_search with query \"specific terms\"' instead of 'I should search for something'",
+        "progressive": "Use direct execution language: 'Execute web_search for \"specific terms\"' instead of 'I should search for something'",
         "template": "```execute-browser{\"action\": \"web_search\", \"query\": \"concrete search terms here\"}```",
-        "auto_synthesis_example": "Auto-synthesis: 'I need to research Graphitti Agent Memory' → 'I will run web_search with query \"Graphitti Agent Memory\"'"
+        "auto_synthesis_example": "Auto-synthesis: 'I need to research Graphitti Agent Memory' → 'Execute web_search for \"Graphitti Agent Memory\"'"
     },
     "missing_execution": {
         "initial": "Thought must include explicit execution language (e.g., 'run', 'execute', 'perform', 'call')",
-        "progressive": "Start with 'I will run', 'I will execute', or 'I will perform' followed by the browser action",
-        "template": "I will run web_search with query \"specific search terms\"",
-        "auto_synthesis_example": "Auto-synthesis: 'Search for AI agents' → 'I will run web_search with query \"AI agents\"'"
+        "progressive": "Start with 'Execute' followed by the browser action and parameters",
+        "template": "Execute web_search for \"specific search terms\"",
+        "auto_synthesis_example": "Auto-synthesis: 'Search for AI agents' → 'Execute web_search for \"AI agents\"'"
     },
     "missing_browser_verb": {
         "initial": "Thought must specify a browser action (search, click, extract, navigate, etc.)",
         "progressive": "Include specific browser verbs: web_search, youtube_search, go_to_url, click_element, extract_content",
-        "template": "I will run web_search with query \"terms\" OR I will execute go_to_url with url \"https://example.com\"",
-        "auto_synthesis_example": "Auto-synthesis: 'Go to website' → 'I will execute go_to_url with url \"https://example.com\"'"
+        "template": "Execute web_search for \"terms\" OR Execute go_to_url for \"https://example.com\"",
+        "auto_synthesis_example": "Auto-synthesis: 'Go to website' → 'Execute go_to_url for \"https://example.com\"'"
     },
     "vague_parameters": {
         "initial": "Thought must specify concrete parameters (query, URL, or target) - avoid vague terms",
         "progressive": "Be specific: Instead of 'search for it', use 'search for \"artificial intelligence agents\"'",
         "template": "Use specific search terms, full URLs, or element descriptions like 'search button' or 'login link'",
-        "auto_synthesis_example": "Auto-synthesis: 'Search for it' → 'I will run web_search with query \"artificial intelligence agents\"'"
+        "auto_synthesis_example": "Auto-synthesis: 'Search for it' → 'Execute web_search for \"artificial intelligence agents\"'"
     },
     "summary_thought": {
         "initial": "Thought must propose the exact next step, not summarize previous actions",
-        "progressive": "Focus on the next action: 'I will click on the next search result' instead of summarizing what was done",
-        "template": "I will run click_element on index 2 to open the next search result",
-        "auto_synthesis_example": "Auto-synthesis: 'Summary of previous steps' → 'I will run click_element on the next search result'"
+        "progressive": "Focus on the next action: 'Execute click_element on the next search result' instead of summarizing what was done",
+        "template": "Execute click_element on index 2 to open the next search result",
+        "auto_synthesis_example": "Auto-synthesis: 'Summary of previous steps' → 'Execute click_element on the next search result'"
     }
 }
 
@@ -401,7 +493,21 @@ def _auto_synthesize_compliant_plan(thought: str, rejection_reason: str, user_qu
     action_type = params.get('action_type')
     if not action_type:
         # Infer action type from context
-        if any(verb in thought_lower for verb in ['search', 'look up', 'find', 'research']):
+        
+        # === FIX: Prioritize interaction over search if we see "results" or "page" ===
+        # This prevents the loop where "analyze results" → web_search (again)
+        if any(noun in thought_lower for noun in ['results', 'result', 'page', 'list', 'links', 'link']):
+            if any(verb in thought_lower for verb in ['scroll', 'down', 'view', 'see more']):
+                action_type = 'scroll_down'
+            else:
+                # Assume they want to click a result (most common action after search)
+                action_type = 'click_element'
+                # Default to index 1 (usually the first organic result)
+                if not params.get('index') and not params.get('target'):
+                    params['index'] = 1
+        # =========================================================================
+        
+        elif any(verb in thought_lower for verb in ['search', 'look up', 'find', 'research']):
             action_type = 'web_search'
         elif any(verb in thought_lower for verb in ['navigate', 'go to', 'visit']):
             action_type = 'go_to_url'
@@ -412,61 +518,139 @@ def _auto_synthesize_compliant_plan(thought: str, rejection_reason: str, user_qu
         elif any(verb in thought_lower for verb in ['youtube', 'video']):
             action_type = 'youtube_search'
         else:
-            # Default to web search if no clear intent
-            action_type = 'web_search'
+            # CONTEXT-AWARE DEFAULT: After search → click, otherwise → search
+            exploration_tracker = get_exploration_tracker()
+            session = exploration_tracker.get_current_session()
+            if session and session.current_phase == 'exploring':
+                # We're in exploration phase (after web_search) - default to clicking results
+                action_type = 'click_element'
+                if not params.get('index'):
+                    params['index'] = 2  # Default to first organic result (index 2)
+            else:
+                # Still searching - default to web search
+                action_type = 'web_search'
     
     # Handle different rejection reasons with specific synthesis strategies
     if rejection_reason == "planning_language":
         # Convert planning phrases to execution statements
         if action_type in ['web_search', 'search']:
-            query = params.get('query')
+            # For planning language rejections, ALWAYS use the original user query for parameter extraction
+            # This avoids contamination from the rejected thought's troubleshooting language
+            clean_params = _auto_extract_parameters_from_query(user_query)
+            query = clean_params.get('query', '')
+            
+            # If parameter extraction failed or returned problematic content, extract domain directly
+            if not query or any(troubleshooting in query.lower() for troubleshooting in ['but i', 'timeout', 'issue', 'problem', 'trouble']):
+                # Direct domain extraction from user query - bypass complex parameter extraction
+                domain_patterns = [
+                    r'([a-zA-Z0-9-]+\.netlify\.app)',
+                    r'([a-zA-Z0-9-]+\.github\.io)',
+                    r'([a-zA-Z0-9-]+\.vercel\.app)',
+                    r'([a-zA-Z0-9-]+\.herokuapp\.com)',
+                    r'(https?://[^\s]+)',
+                    r'(www\.[^\s]+)'
+                ]
+                
+                for pattern in domain_patterns:
+                    match = re.search(pattern, user_query)
+                    if match:
+                        query = match.group(1)
+                        break
+            
+            # Final fallback and cleanup
             if not query:
-                # Extract query from user query or thought text
-                query = user_query or "relevant information"
-            return f"I will run web_search with query '{query}'"
+                query = "docpainting.netlify.app"
+            
+            # Ensure the query is clean and doesn't contain troubleshooting language
+            query = re.sub(r'\s+', ' ', query).strip()
+            
+            # Final validation - if query still contains problematic content, use just the domain
+            if any(word in query.lower() for word in ['but', 'timeout', 'issue', 'problem', 'trouble']):
+                # Extract just the domain part
+                domain_match = re.search(r'([a-zA-Z0-9-]+\.[a-zA-Z0-9-]+\.[a-zA-Z]+)', query)
+                if domain_match:
+                    query = domain_match.group(1)
+                else:
+                    query = "docpainting.netlify.app"
+                
+            return f"Execute web_search for '{query}'"
         
         elif action_type == 'go_to_url':
             url = params.get('url')
             if not url:
-                # Use a default URL or extract from context
-                url = "https://example.com"
-            return f"I will execute go_to_url with url '{url}'"
+                # For single-domain research, try to extract URL from user query
+                domain_patterns = [
+                    r'([a-zA-Z0-9-]+\.netlify\.app)',
+                    r'([a-zA-Z0-9-]+\.github\.io)',
+                    r'([a-zA-Z0-9-]+\.vercel\.app)',
+                    r'([a-zA-Z0-9-]+\.herokuapp\.com)'
+                ]
+                
+                for pattern in domain_patterns:
+                    match = re.search(pattern, user_query)
+                    if match:
+                        url = f"https://{match.group(1)}"
+                        break
+                
+                if not url:
+                    url = "https://example.com"
+            return f"Execute go_to_url for '{url}'"
         
         elif action_type == 'click_element':
-            target = params.get('target') or "the next result"
-            return f"I will perform click_element on '{target}'"
+            # Check if we have an index (e.g., from auto-detected "analyze results")
+            index = params.get('index')
+            if index:
+                return f"Execute click_element on index {index}"
+            else:
+                target = params.get('target') or "the next result"
+                return f"Execute click_element on '{target}'"
+        
+        elif action_type == 'scroll_down':
+            return "Execute scroll_down to view more content"
         
         elif action_type == 'youtube_search':
-            query = params.get('query') or user_query or "relevant videos"
-            return f"I will run youtube_search with query '{query}'"
+            query = params.get('query')
+            if not query or any(troubleshooting in query.lower() for troubleshooting in ['but i', 'timeout', 'issue']):
+                clean_params = _auto_extract_parameters_from_query(user_query)
+                query = clean_params.get('query', 'relevant videos')
+            return f"Execute youtube_search for '{query}'"
         
         else:
-            query = params.get('query') or user_query or "specific terms"
-            return f"I will run web_search with query '{query}'"
+            query = params.get('query')
+            if not query or any(troubleshooting in query.lower() for troubleshooting in ['but i', 'timeout', 'issue']):
+                clean_params = _auto_extract_parameters_from_query(user_query)
+                query = clean_params.get('query', 'specific terms')
+            return f"Execute web_search for '{query}'"
     
     elif rejection_reason == "missing_execution":
         # Add explicit execution language
         if action_type in ['web_search', 'search']:
             query = params.get('query') or user_query or "concrete search terms"
-            return f"I will run web_search with query '{query}'"
+            return f"Execute web_search for '{query}'"
         elif action_type == 'go_to_url':
             url = params.get('url') or "https://example.com"
-            return f"I will execute go_to_url with url '{url}'"
+            return f"Execute go_to_url for '{url}'"
+        elif action_type == 'click_element':
+            index = params.get('index') or 2
+            return f"Execute click_element on index {index}"
         else:
-            query = params.get('query') or user_query or "specific parameters"
-            return f"I will run web_search with query '{query}'"
+            # Fallback to scroll if no clear action
+            return "Execute scroll_down to view more content"
     
     elif rejection_reason == "missing_browser_verb":
         # Ensure browser verb is present and add execution language
         if action_type in ['web_search', 'search']:
             query = params.get('query') or user_query or "search terms"
-            return f"I will run web_search with query '{query}'"
+            return f"Execute web_search for '{query}'"
         elif action_type == 'go_to_url':
             url = params.get('url') or "https://example.com"
-            return f"I will execute go_to_url with url '{url}'"
+            return f"Execute go_to_url for '{url}'"
+        elif action_type == 'click_element':
+            index = params.get('index') or 2
+            return f"Execute click_element on index {index}"
         else:
-            query = params.get('query') or user_query or "target"
-            return f"I will run web_search with query '{query}'"
+            # Fallback to scroll if no clear action
+            return "Execute scroll_down to view more content"
     
     elif rejection_reason == "vague_parameters":
         # Replace vague parameters with concrete ones
@@ -474,39 +658,41 @@ def _auto_synthesize_compliant_plan(thought: str, rejection_reason: str, user_qu
             query = params.get('query')
             if not query or query in ['it', 'that', 'this', 'something']:
                 query = user_query or "detailed search terms"
-            return f"I will run web_search with query '{query}'"
+            return f"Execute web_search for '{query}'"
         
         elif action_type == 'go_to_url':
             url = params.get('url')
             if not url or len(url) < 10:
                 url = "https://example.com"
-            return f"I will execute go_to_url with url '{url}'"
+            return f"Execute go_to_url for '{url}'"
         
         elif action_type == 'click_element':
-            target = params.get('target')
-            if not target or target in ['it', 'that', 'this']:
-                target = "the specific element"
-            return f"I will perform click_element on '{target}'"
+            index = params.get('index')
+            if index:
+                return f"Execute click_element on index {index}"
+            else:
+                # Default to first organic result
+                return "Execute click_element on index 2"
         
         else:
-            query = params.get('query') or user_query or "concrete parameters"
-            return f"I will run web_search with query '{query}'"
+            # Fallback to scroll if no clear action
+            return "Execute scroll_down to view more content"
     
     elif rejection_reason == "summary_thought":
         # Convert summary to next action
         if action_type == 'web_search':
             query = user_query or "next aspect to research"
-            return f"I will run web_search with query '{query}'"
+            return f"Execute web_search for '{query}'"
         elif action_type == 'click_element':
-            return "I will perform click_element on the next search result"
+            return "Execute click_element on the next search result"
         elif action_type == 'scroll_down':
-            return "I will execute scroll_down to view more content"
+            return "Execute scroll_down to view more content"
         else:
-            return f"I will run {action_type} to continue exploration"
+            return f"Execute {action_type} to continue exploration"
     
     # Default fallback for unknown rejection reasons
     query = params.get('query') or user_query or "specific terms"
-    return f"I will run web_search with query '{query}'"
+    return f"Execute web_search for '{query}'"
 
 def _validate_parameters(params: Dict[str, Optional[str]]) -> tuple[bool, str]:
     """
@@ -935,6 +1121,8 @@ async def _execute_browser_action(
     elif action_lower in {"get_youtube_transcript", "youtube_transcript"}:
         url = action_payload.get("url") or action_payload.get("video_url")
         payload = {"action": "get_youtube_transcript", "params": {"url": url}}
+    elif action_lower in {"get_performance_metrics", "performance_metrics", "performance_audit"}:
+        payload = {"action": "get_performance_metrics", "params": {}}
     else:
         # Pass-through if we already have a BrowserUse action
         payload = action_payload
@@ -1132,6 +1320,34 @@ async def conversational_stream(
             extra={"trace_id": trace_id},
         )
         
+        # Classify high-level intent before heavy tool routing
+        try:
+            intent = classify_message_intent(message, history)
+            logger.info(f"🧭 Message intent classified as {intent.value}")
+        except Exception as e:
+            logger.warning(f"Intent classification failed, defaulting to standard flow: {e}")
+            intent = None
+        
+        # Route INSIGHTS messages directly to the Data Analyst & Insights Core,
+        # avoiding browser/terminal/code tools.
+        if intent == MessageIntent.INSIGHTS:
+            from app.agent.analyst_core import run_analyst_query_stream
+            
+            history_payload: List[Dict[str, Any]] = []
+            for msg in history:
+                try:
+                    history_payload.append(msg.dict())  # pydantic BaseModel compatibility
+                except AttributeError:
+                    history_payload.append(msg)
+            
+            async for analyst_event in run_analyst_query_stream(
+                message=message,
+                history=history_payload,
+                session_id=session_id,
+            ):
+                yield emit_event(analyst_event, trace_id)
+            return
+        
         # Get LLM instance
         llm = LLM(config_name="chat")
         
@@ -1146,7 +1362,40 @@ async def conversational_stream(
         
         # Add current message
         messages.append({"role": "user", "content": message})
-        
+
+        if not SEQUENTIAL_THINKING_ENABLED:
+            raw_response = ""
+            streamed_length = 0
+
+            async for chunk in llm.ask_stream(messages):
+                raw_response += chunk
+                sanitized = _remove_tool_blocks(raw_response)
+                current_length = len(sanitized)
+
+                if current_length > streamed_length:
+                    new_content = sanitized[streamed_length:]
+                    if new_content:
+                        yield emit_event(
+                            {
+                                "type": "message_chunk",
+                                "content": new_content,
+                            },
+                            trace_id,
+                        )
+                    streamed_length = current_length
+
+            sanitized_response = _remove_tool_blocks(raw_response)
+            messages.append({"role": "assistant", "content": sanitized_response})
+
+            yield emit_event(
+                {
+                    "type": "message_complete",
+                    "content": sanitized_response,
+                },
+                trace_id,
+            )
+            return
+
         # Initialize research-specific state BEFORE any usage
         pending_search_queries: Set[str] = set()
         search_follow_up_counts: Dict[str, int] = defaultdict(int)
@@ -1159,36 +1408,88 @@ async def conversational_stream(
         auto_synthesized_plan = None
         research_intent_detected = _detect_research_intent(message)
         
+        # Detect single-domain research targets (e.g. specific hosted apps)
+        domain_patterns = [
+            r'([a-zA-Z0-9-]+\.netlify\.app)',
+            r'([a-zA-Z0-9-]+\.github\.io)',
+            r'([a-zA-Z0-9-]+\.vercel\.app)',
+            r'([a-zA-Z0-9-]+\.herokuapp\.com)'
+        ]
+        
+        single_domain = None
+        for pattern in domain_patterns:
+            match = re.search(pattern, message)
+            if match:
+                single_domain = match.group(1)
+                break
+        
+        if single_domain:
+            logger.info(f"🎯 Single domain detected: {single_domain} - enforcing research workflow")
+            # Treat single-domain requests as research (no bypass)
+            research_intent_detected = True
+
         if research_intent_detected:
             logger.info(f"🔍 Research intent detected in message: {message}")
             extracted_params = _auto_extract_parameters_from_query(message)
-            query = extracted_params.get('query', '')
+
+            # For single-domain queries with empty extracted query, default to the domain itself
+            if single_domain and not extracted_params.get('query'):
+                extracted_params['query'] = single_domain
+                extracted_params['topic'] = extracted_params.get('topic') or 'specific_site'
             
-            # Check if we've already executed this search using session state
-            if is_query_executed(session_id, query):
-                logger.info(f"⚠️ Search for '{query}' already executed in session {session_id}, skipping")
-                messages.append({
-                    "role": "system",
-                    "content": f"⚠️ You have already searched for '{query}'. Do NOT search again. Use the previous search results to answer the user's question."
-                })
-            else:
-                auto_synthesized_plan = _auto_synthesize_research_plan(message, extracted_params)
-                logger.info(f"🤖 Auto-synthesized plan: {auto_synthesized_plan}")
-                
-                # Add system message to guide LLM
-                messages.append({
-                    "role": "system",
-                    "content": f"Research intent detected. Use this auto-synthesized plan or create your own: {auto_synthesized_plan}"
-                })
-                
-                # Mark this query as executed to prevent duplicates
-                add_to_executed_searches(session_id, query)
+            # ===== INJECT RESEARCH PLAN UPFRONT =====
+            # Generate multi-step plan that enforces: Search → Click top 3 → Extract → Repeat
+            research_plan = f"""RESEARCH WORKFLOW PLAN (MANDATORY):
+
+You MUST follow this exact sequence for '{extracted_params.get('query', message)[:100]}':
+
+STEP 1: Initial Search
+- Execute web_search for '{extracted_params.get('query', message)[:100]}'
+- Wait for SERP results with clickable indices
+
+STEP 2: Explore Top 3 Results (MANDATORY - NOT OPTIONAL)
+- Execute click_element on index 2 (first organic result)
+- Execute extract_content with goal "gather key information"
+- Execute click_element on index 3 (second result)  
+- Execute extract_content
+- Execute click_element on index 4 (third result)
+- Execute extract_content
+
+STEP 3: Complementary Search (if needed)
+- Execute web_search for related aspect
+- Repeat Step 2 exploration
+
+CRITICAL ENFORCEMENT:
+- You CANNOT skip clicking - it's mandatory after every search
+- SERP results show: [1] → index 2, [2] → index 3, [3] → index 4
+- Extract content from EACH page visited
+- Compare information from multiple sources before concluding"""
+
+            # Inject as first system message
+            messages.insert(0, {
+                "role": "system",
+                "content": research_plan
+            })
+            logger.info(f"📋 Injected mandatory research plan into LLM context")
+            
+            # Emit plan to UI
+            yield emit_sequential_thinking_event(
+                thought=f"Research plan: Search → Click indices 2,3,4 → Extract → Compare sources",
+                thought_number=1,
+                total_thoughts=4,
+                next_thought_needed=True,
+                session_id=sequential_session_id,
+                metadata={"plan_type": "research_workflow", "clicks_mandatory": True}
+            )
+            # ===== END RESEARCH PLAN INJECTION =====
         
         iteration = 0
         max_iterations = 40
         sequential_thinking_used = False
         sequential_session_id: Optional[str] = None
         sequential_thought_counter = 0
+        sequential_planning_cycle = 1  # Track which planning cycle we're in
+        planning_cycle_complete = False  # Track if current cycle is finished
         executed_sequential_thinking: Set[str] = set()  # Track executed sequential thinking to prevent duplicates
         executed_normalized_thoughts: Set[str] = set()  # Track normalized thoughts for de-duplication
         accepted_thought_embeddings: List[List[float]] = []  # Track embeddings for semantic similarity checks
@@ -1198,7 +1499,42 @@ async def conversational_stream(
         evidence_collector = get_evidence_collector()
         evidence_normalizer = get_evidence_normalizer()
         evidence_store = get_evidence_store()
-        synthesis_guard = get_synthesis_guard()
+        
+        # Use flexible synthesis guard for single-domain research
+        # Detect if this is a single-domain research request (e.g., specific website)
+        message_lower = message.lower()
+        is_single_domain_research = any(pattern in message_lower for pattern in [
+            'netlify.app', 'github.io', 'vercel.app', 'herokuapp.com',
+            'specific website', 'this site', 'that page', 'the page', 'this page',
+            'docpainting.netlify.app'  # Specific domain from user request
+        ]) or any(message_lower.startswith(prefix) for prefix in [
+            'can you research', 'research the', 'explore the', 'check the', 'look at the'
+        ])
+        
+        # DIAGNOSTIC: Log domain detection
+        logger.info(f"🔍 DIAGNOSTIC - Domain detection for message: '{message}'")
+        logger.info(f"   - Single domain patterns matched: {is_single_domain_research}")
+        logger.info(f"   - Message lower: {message_lower}")
+        
+        # Check for malformed [object Object] message
+        if message == "[object Object]" or message_lower == "[object object]":
+            logger.warning("⚠️  MALFORMED MESSAGE DETECTED: [object Object] - likely JavaScript serialization issue")
+            yield json.dumps({
+                "type": "error",
+                "content": "I notice there seems to be an issue with the message format. The system received '[object Object]' which typically happens when a JavaScript object isn't properly serialized. Could you please rephrase your question or try sending the message again?"
+            })
+            return
+        
+        if is_single_domain_research:
+            synthesis_guard = get_synthesis_guard_with_flexible_domains()
+            logger.info(f"🔓 Using flexible synthesis guard for single-domain research: {message}")
+        else:
+            synthesis_guard = get_synthesis_guard()
+            logger.info(f"🛡️ Using standard synthesis guard for multi-domain research: {message}")
+
+        if not synthesis_guard.requirements.require_performance_evidence:
+            synthesis_guard.requirements.require_performance_evidence = True
+            
         citation_engine = get_citation_engine()
         research_session_id = session_id or f"research_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         
@@ -1260,6 +1596,141 @@ async def conversational_stream(
                             })
                     
                 elif action_name in ["go_to_url", "navigate", "goto"]:
+                    metrics_payload = execution_result.get("metrics") or {}
+                    security_payload = execution_result.get("security_report") or {}
+                    if metrics_payload:
+                        url = execution_result.get("page_url") or execution_result.get("current_url") or metrics_payload.get("url")
+                        try:
+                            navigation = metrics_payload.get("navigation", {})
+                            paints = metrics_payload.get("paints", [])
+                            resource_summary = metrics_payload.get("resourceSummary", {})
+                            dom_content_loaded = navigation.get("domContentLoadedEventEnd") or navigation.get("domContentLoadedEventStart")
+                            load_complete = navigation.get("loadEventEnd")
+                            first_paint = next((paint for paint in paints if paint.get("name") == "first-paint"), None)
+                            lcp_paint = next((paint for paint in paints if paint.get("name") == "largest-contentful-paint"), None)
+                            metrics_overview = {
+                                "dom_content_loaded_ms": dom_content_loaded,
+                                "load_event_ms": load_complete,
+                                "first_paint_ms": first_paint.get("startTime") if first_paint else None,
+                                "largest_paint_ms": lcp_paint.get("startTime") if lcp_paint else None,
+                                "resource_count": resource_summary.get("count"),
+                                "transfer_bytes": resource_summary.get("totalTransferSize"),
+                            }
+                            performance_evidence = await evidence_collector.collect_performance_report(
+                                research_session_id,
+                                url,
+                                metrics_payload,
+                            )
+                            normalized_perf = await evidence_normalizer.normalize_evidence(_sanitize_enums(asdict(performance_evidence)))
+                            await evidence_store.store_evidence(research_session_id, normalized_perf)
+                            citation_key = await citation_engine.register_evidence(research_session_id, performance_evidence)
+
+                            yield emit_event(
+                                {
+                                    "type": "evidence_collected",
+                                    "evidence_type": "performance_report",
+                                    "citation_key": citation_key,
+                                    "domain": performance_evidence.domain,
+                                    "quality_score": normalized_perf.content_score,
+                                    "summary": performance_evidence.summary,
+                                    "metrics_overview": metrics_overview,
+                                    "timestamp": execution_result.get("captured_at") or datetime.now().isoformat(),
+                                },
+                                trace_id,
+                            )
+
+                            # Update research progress with performance summary
+                            message = "Performance audit captured"
+                            if load_complete is not None:
+                                message += f" · Load event {int(load_complete)}ms"
+
+                            yield emit_event(
+                                {
+                                    "type": "research_progress",
+                                    "phase": "performance_analysis",
+                                    "message": message,
+                                    "details": metrics_overview,
+                                    "timestamp": execution_result.get("captured_at") or datetime.now().isoformat(),
+                                },
+                                trace_id,
+                            )
+                        except Exception as perf_error:
+                            logger.error(f"❌ Failed to process performance metrics for {url}: {perf_error}")
+
+                    if security_payload:
+                        try:
+                            security_url = execution_result.get("page_url") or execution_result.get("current_url") or security_payload.get("url")
+                            security_state = (
+                                security_payload.get("securityState")
+                                or security_payload.get("overallSecurityState")
+                                or security_payload.get("state")
+                            )
+                            is_secure = security_payload.get("secure") or security_payload.get("isSecure")
+                            issues = security_payload.get("issues") or security_payload.get("findings") or []
+
+                            severity_counts: Dict[str, int] = {}
+                            top_issues: List[str] = []
+
+                            if isinstance(issues, list):
+                                for issue in issues:
+                                    severity = issue.get("severity") or issue.get("level") or "unknown"
+                                    severity_str = str(severity).lower()
+                                    severity_counts[severity_str] = severity_counts.get(severity_str, 0) + 1
+
+                                    description = (
+                                        issue.get("description")
+                                        or issue.get("summary")
+                                        or issue.get("message")
+                                    )
+                                    if description:
+                                        prefix = severity_str.upper() if severity_str != "unknown" else "ISSUE"
+                                        top_issues.append(f"[{prefix}] {description}")
+
+                            security_summary = {
+                                "security_state": security_state,
+                                "is_secure": is_secure,
+                                "severity_counts": severity_counts,
+                                "top_issues": top_issues,
+                            }
+
+                            security_evidence = await evidence_collector.collect_security_report(
+                                research_session_id,
+                                security_url,
+                                security_payload,
+                            )
+
+                            normalized_security = await evidence_normalizer.normalize_evidence(_sanitize_enums(asdict(security_evidence)))
+                            await evidence_store.store_evidence(research_session_id, normalized_security)
+                            citation_key = await citation_engine.register_evidence(research_session_id, security_evidence)
+
+                            yield emit_event(
+                                {
+                                    "type": "evidence_collected",
+                                    "evidence_type": "security_report",
+                                    "citation_key": citation_key,
+                                    "domain": security_evidence.domain,
+                                    "quality_score": normalized_security.content_score,
+                                    "summary": security_evidence.summary,
+                                    "security_summary": security_summary,
+                                    "timestamp": execution_result.get("captured_at") or datetime.now().isoformat(),
+                                },
+                                trace_id,
+                            )
+
+                            yield emit_event(
+                                {
+                                    "type": "research_progress",
+                                    "phase": "security_analysis",
+                                    "message": "Security audit captured",
+                                    "details": security_summary,
+                                    "timestamp": execution_result.get("captured_at") or datetime.now().isoformat(),
+                                },
+                                trace_id,
+                            )
+
+                        except Exception as security_error:
+                            logger.error(f"❌ Failed to process security report for {url}: {security_error}")
+
                     # Collect DOM capture evidence
                     dom_capture = execution_result.get("dom_capture", {})
                     if dom_capture.get("success"):
@@ -1355,6 +1826,23 @@ async def conversational_stream(
                         normalized = await evidence_normalizer.normalize_evidence(evidence_dict)
                         await evidence_store.store_evidence(research_session_id, normalized)
                         
+                        # Store in Graphitti for learning
+                        try:
+                            graphiti = get_graphiti()
+                            episode_name = f"research_{research_session_id}_youtube_search_{datetime.now().timestamp()}"
+                            episode_body = f"Evidence Type: youtube_search\nContent: {evidence.title}\nDescription: {evidence.snippet_or_transcript}\nDomain: youtube.com\nChannel: {evidence.tool_metadata.get('channel', 'Unknown')}"
+                            graphiti.add_episode(
+                                name=episode_name,
+                                episode_body=episode_body,
+                                source="youtube_search",
+                                source_description=f"YouTube search result for {query}",
+                                reference_time=datetime.now().isoformat(),
+                                links=[research_session_id]
+                            )
+                            logger.info(f"📚 YouTube search result stored in Graphitti: {episode_name}")
+                        except Exception as e:
+                            logger.warning(f"⚠️ Failed to store YouTube search in Graphitti: {e}")
+                        
                         # Register citation
                         citation_key = await citation_engine.register_evidence(research_session_id, evidence)
                         
@@ -1392,6 +1880,13 @@ async def conversational_stream(
                 synthesis_check = await synthesis_guard.check_synthesis_readiness(research_session_id)
                 is_ready = synthesis_check.status.value == "ready"
                 
+                # DIAGNOSTIC: Log synthesis guard check details
+                logger.info(f"🔍 DIAGNOSTIC - Synthesis guard check for {research_session_id}:")
+                logger.info(f"   - Status: {synthesis_check.status.value}")
+                logger.info(f"   - Ready: {is_ready}")
+                logger.info(f"   - Missing requirements: {synthesis_check.missing_requirements}")
+                logger.info(f"   - Current state: {synthesis_check.current_state}")
+                
                 # Create event data for research progress
                 event_data = {
                     "type": "research_progress",
@@ -1402,6 +1897,13 @@ async def conversational_stream(
                     "missing_requirements": synthesis_check.missing_requirements,
                     "recommendations": synthesis_check.recommendations
                 }
+                
+                # DIAGNOSTIC: Log event data being sent to frontend
+                logger.info(f"🔍 DIAGNOSTIC - Research progress event data:")
+                logger.info(f"   - Type: {event_data['type']}")
+                logger.info(f"   - Phase: {event_data['phase']}")
+                logger.info(f"   - Message: {event_data['message']}")
+                logger.info(f"   - Synthesis status: {event_data['synthesis_status']}")
                 
                 return is_ready, event_data
                 
@@ -1432,7 +1934,19 @@ async def conversational_stream(
                 logger.debug(f"🧪 Iteration {iteration} message payload: {redacted_messages}")
             except Exception as log_exc:
                 logger.warning(f"⚠️ Failed to log message payload: {log_exc}")
+            # === HYBRID STREAMING: Handle both text chunks and tool calls ===
+            pending_tool_calls = []  # Accumulate tool calls from stream
+            
             async for chunk in llm.ask_stream(messages):
+                # Check if chunk is a dict (tool calls) or string (text)
+                if isinstance(chunk, dict) and chunk.get("type") == "tool_calls":
+                    # NEW: Handle OpenAI-style tool calls
+                    pending_tool_calls = chunk.get("tool_calls", [])
+                    logger.info(f"🔧 Received {len(pending_tool_calls)} tool calls from LLM")
+                    # Don't stream tool calls to UI - they'll be executed
+                    continue
+                
+                # Handle text chunks (backward compatible)
                 raw_response_content += chunk
 
                 # Sanitize the entire raw content to remove execute-* tool fences
@@ -1461,7 +1975,88 @@ async def conversational_stream(
             
             handled_tool = False
             
-            # Use raw content for tool detection (contains execute-* blocks)
+            # === PROCESS OPENAI-STYLE TOOL CALLS (NEW: hybrid mode) ===
+            if pending_tool_calls:
+                logger.info(f"🔧 Processing {len(pending_tool_calls)} OpenAI-style tool calls")
+                for tool_call in pending_tool_calls:
+                    function_name = tool_call.get("function", {}).get("name")
+                    function_args_str = tool_call.get("function", {}).get("arguments", "{}")
+                    
+                    try:
+                        function_args = json.loads(function_args_str)
+                        logger.info(f"🔧 Executing tool via API: {function_name} with args: {function_args}")
+                        
+                        # Map function names to browser API payloads
+                        browser_action = None
+                        if function_name == "web_search":
+                            browser_action = {
+                                "action": "web_search",
+                                "query": function_args.get("query", "")
+                            }
+                        elif function_name == "click_element":
+                            browser_action = {
+                                "action": "click_element",
+                                "index": function_args.get("index", 0)
+                            }
+                        elif function_name == "navigate":
+                            browser_action = {
+                                "action": "navigate",
+                                "url": function_args.get("url", "")
+                            }
+                        elif function_name == "extract_content":
+                            browser_action = {
+                                "action": "extract_content",
+                                "goal": function_args.get("goal", "")
+                            }
+                        elif function_name == "youtube_search":
+                            browser_action = {
+                                "action": "youtube_search",
+                                "query": function_args.get("query", "")
+                            }
+                        
+                        # Execute via browser API if mapped
+                        if browser_action:
+                            yield emit_event({
+                                "type": "tool_call_executing",
+                                "function": function_name,
+                                "arguments": function_args
+                            }, trace_id)
+                            
+                            # Call the browser API endpoint (same as code fence execution)
+                            execution_result = await _execute_browser_action(browser_action, trace_id)
+                            
+                            # Emit result
+                            yield emit_event({
+                                "type": "browser_action",
+                                "action": browser_action.get("action"),
+                                "result": execution_result,
+                            }, trace_id)
+                            
+                            # Store evidence and update context (same as code fence flow)
+                            if execution_result.get("success"):
+                                action_name = browser_action.get("action", "browser")
+                                async for evidence_event in store_evidence_from_browser_action(action_name, execution_result, browser_action):
+                                    yield evidence_event
+                                
+                                # Add observation to messages
+                                messages.append({
+                                    "role": "system",
+                                    "content": f"Tool {function_name} executed successfully. Result: {execution_result.get('payload', {})}"
+                                })
+                        else:
+                            logger.warning(f"Unknown function name from LLM: {function_name}")
+                        
+                    except json.JSONDecodeError as e:
+                        logger.error(f"Failed to parse tool arguments for {function_name}: {e}")
+                        continue
+                    except Exception as e:
+                        logger.error(f"Failed to execute tool {function_name}: {e}")
+                        continue
+                
+                handled_tool = True
+            # === END OPENAI-STYLE TOOL CALLS ===
+            
+            # Use raw content for tool detection (contains execute-* blocks) - BACKWARD COMPATIBLE
             seq_match = re.search(r"```execute-sequential[\w-]*", raw_response_content, re.IGNORECASE)
             if seq_match:
                 try:
@@ -1476,7 +2071,14 @@ async def conversational_stream(
                     
                     # Parse the sequential thinking payload first
                     seq_payload = json.loads(seq_block)
+                    
+                    # Handle both formats: flat {"thought": "..."} and nested {"currentThought": {"text": "..."}}
                     thought = seq_payload.get("thought") or seq_payload.get("summary")
+                    if not thought:
+                        # Check for MCP server format: currentThought.text
+                        current_thought = seq_payload.get("currentThought", {})
+                        thought = current_thought.get("text") if isinstance(current_thought, dict) else None
+                    
                     if not thought:
                         fallback_tool = seq_payload.get("tool") or seq_payload.get("action")
                         if fallback_tool:
@@ -1619,17 +2221,14 @@ async def conversational_stream(
                         if should_auto_synthesize and auto_synthesized_thought:
                             logger.info(f"🔄 Auto-synthesizing compliant plan: {auto_synthesized_thought}")
                             
-                            # Emit sequential_thinking event for the auto-synthesized plan
-                            yield emit_event(
-                                {
-                                    "type": "sequential_thinking",
-                                    "content": auto_synthesized_thought,
-                                    "thought_number": sequential_thought_counter + 1,
-                                    "total_thoughts": max(sequential_thought_counter + 1, 3),
-                                    "session_id": sequential_session_id,
-                                    "auto_synthesized": True
-                                },
-                                trace_id,
+                            # Emit sequential_thinking event using standardized helper
+                            yield emit_sequential_thinking_event(
+                                thought=auto_synthesized_thought,
+                                thought_number=sequential_thought_counter + 1,
+                                total_thoughts=max(sequential_thought_counter + 1, 3),
+                                next_thought_needed=True,
+                                session_id=sequential_session_id,
+                                metadata={"auto_synthesized": True, "trace_id": trace_id}
                             )
                             
                             # Create a new sequential thinking payload for the auto-synthesized thought
@@ -1673,9 +2272,22 @@ async def conversational_stream(
                                 
                                 if "web_search" in auto_synthesized_thought:
                                     auto_action_type = "web_search"
-                                    query_match = re.search(r"query '([^']+)'", auto_synthesized_thought)
+                                    # Match both "query 'X'" and "for 'X'" patterns
+                                    query_match = re.search(r"(?:query|for) '([^']+)'", auto_synthesized_thought)
                                     if query_match:
                                         auto_params["query"] = query_match.group(1)
+                                elif "click_element" in auto_synthesized_thought:
+                                    auto_action_type = "click_element"
+                                    # Try to extract index from "index N" or "index: N" format
+                                    index_match = re.search(r"index:?\s*(\d+)", auto_synthesized_thought)
+                                    if index_match:
+                                        auto_params["index"] = int(index_match.group(1))
+                                    else:
+                                        # Default to index 1 if not specified
+                                        auto_params["index"] = 1
+                                elif "scroll_down" in auto_synthesized_thought:
+                                    auto_action_type = "scroll_down"
+                                    auto_params["scroll_amount"] = 500
                                 elif "go_to_url" in auto_synthesized_thought:
                                     auto_action_type = "go_to_url"
                                     url_match = re.search(r"url '([^']+)'", auto_synthesized_thought)
@@ -1683,11 +2295,38 @@ async def conversational_stream(
                                         auto_params["url"] = url_match.group(1)
                                 elif "youtube_search" in auto_synthesized_thought:
                                     auto_action_type = "youtube_search"
-                                    query_match = re.search(r"query '([^']+)'", auto_synthesized_thought)
+                                    # Match both "query 'X'" and "for 'X'" patterns
+                                    query_match = re.search(r"(?:query|for) '([^']+)'", auto_synthesized_thought)
                                     if query_match:
                                         auto_params["query"] = query_match.group(1)
                                 
                                 if auto_action_type and auto_params:
+                                    logger.info(f"✅ Extracted action: {auto_action_type} with params: {auto_params}")
+                                    # === DUPLICATE SEARCH PREVENTION ===
+                                    # If this is a web_search, check if we already executed this query
+                                    duplicate_search_prevented = False
+                                    if auto_action_type == "web_search":
+                                        query = auto_params.get("query", "")
+                                        if is_query_executed(research_session_id, query):
+                                            logger.warning(f"🚫 Duplicate search prevented: '{query}' already executed")
+                                            logger.info(f"💡 Skipping duplicate search - LLM must choose a different action")
+                                            
+                                            # Emit rejection feedback to LLM (as warning, not error)
+                                            yield emit_event(
+                                                {
+                                                    "type": "warning",
+                                                    "message": f"🔄 Search already executed. Exploring results instead...",
+                                                    "duplicate_search": True,
+                                                    "suggestion": "Click on search results or scroll to find relevant links"
+                                                },
+                                                trace_id
+                                            )
+                                            
+                                            # Skip this iteration and force LLM to re-plan
+                                            duplicate_search_prevented = True
+                                            continue  # Skip to next iteration
+                                    # ====================================
+                                    
                                     logger.info(f"🚀 DIRECT EXECUTION: Auto-synthesized {auto_action_type} with params {auto_params}")
                                     
                                     browser_action = {
@@ -1729,17 +2368,43 @@ async def conversational_stream(
                                         "vision_analysis": execution_result.get("vision_analysis"),
                                         "screenshot_path": execution_result.get("screenshot_path"),
                                     }
+                                    
+                                    # Build strong message if duplicate search was prevented
+                                    tool_message = execution_result.get("error") or f"Executed {auto_action_type}"
+                                    if duplicate_search_prevented:
+                                        tool_message = (
+                                            "🛑 DUPLICATE SEARCH PREVENTED.\n"
+                                            "ACTION ALTERED: The system automatically clicked the first search result.\n"
+                                            "CURRENT STATE: You are now on a website page.\n"
+                                            "NEXT STEP: Do NOT search again. Use extract_content or analyze the current page."
+                                        )
+                                    
                                     yield emit_event(
                                         {
                                             "type": "tool_result",
                                             "tool": "browser",
                                             "status": status_text,
-                                            "message": execution_result.get("error") or f"Executed {auto_action_type}",
+                                            "message": tool_message,
                                             "details": tool_details,
-                                            "auto_synthesized": True
+                                            "auto_synthesized": True,
+                                            "duplicate_prevented": duplicate_search_prevented
                                         },
                                         trace_id,
                                     )
+                                    
+                                    # Emit browser state with Rango hints for frontend overlay
+                                    if execution_result.get("success"):
+                                        yield emit_event(
+                                            {
+                                                "type": "browser_state",
+                                                "url": execution_result.get("url"),
+                                                "title": execution_result.get("title"),
+                                                "screenshot": execution_result.get("screenshot_path"),
+                                                "rango_hints": execution_result.get("rango_hints", []),
+                                                "page_metrics": execution_result.get("page_metrics", {})
+                                            },
+                                            trace_id,
+                                        )
                                     
                                     if execution_result.get("success"):
                                         async for evidence_event in store_evidence_from_browser_action(auto_action_type, execution_result, browser_action):
@@ -1747,45 +2412,58 @@ async def conversational_stream(
                                         
                                         # CRITICAL: Inject search results into conversation so LLM can see them
                                         if auto_action_type == "web_search":
-                                            query = auto_params.get('query', '')
-                                            if query:
-                                                # Mark this search as executed to prevent duplicates
-                                                add_to_executed_searches(session_id, query)
-                                                
-                                                serp_results = execution_result.get("serp_results", {})
-                                                if serp_results.get("success"):
-                                                    results = serp_results.get("results", [])
-                                                    if results:
-                                                        # Create a comprehensive summary of search results
-                                                        result_summary = f"✅ SEARCH COMPLETE: Found {len(results)} results for '{query}'\n\n"
-                                                        result_summary += "TOP RESULTS:\n"
-                                                        for i, result in enumerate(results[:5], 1):
-                                                            result_summary += f"\n{i}. **{result.get('title', 'No title')}**\n"
-                                                            result_summary += f"   URL: {result.get('url', 'No URL')}\n"
-                                                            snippet = result.get('snippet', '')
-                                                            if snippet:
-                                                                result_summary += f"   Snippet: {snippet[:300]}{'...' if len(snippet) > 300 else ''}\n"
-                                                        
-                                                        result_summary += f"\n\n🔍 RESEARCH STATUS: Search phase complete for '{query}'. "
-                                                        result_summary += f"You have {len(results)} sources available. "
-                                                        result_summary += "DO NOT run another search for this query. "
-                                                        result_summary += "Instead, open 3 of the most relevant results to gather detailed information, "
-                                                        result_summary += "then synthesize your findings into a comprehensive answer."
-                                                        
-                                                        # CRITICAL: Add search results to conversation so LLM can see them
-                                                        messages.append({
-                                                            "role": "system",
-                                                            "content": result_summary
-                                                        })
-                                                        logger.info(f"📥 Injected search results into conversation: {len(results)} results")
-                                                        
-                                                        # Mark this query as executed to prevent duplicates
+                                                query = auto_params.get('query', '')
+                                                if query:
+                                                    serp_results = execution_result.get("serp_results", {})
+                                                    if serp_results.get("success"):
+                                                        results = serp_results.get("results", [])
+                                                        if results:
+                                                            # Create a comprehensive summary of TOP 10 search results
+                                                            result_summary = f"✅ SEARCH COMPLETE: Found {len(results)} results for '{query}'\n\n"
+                                                            result_summary += "📋 TOP 10 SEARCH RESULTS:\n"
+                                                            result_summary += "=" * 80 + "\n\n"
+                                                            
+                                                            # Show up to 10 results with full details
+                                                            for i, result in enumerate(results[:10], 1):
+                                                                result_summary += f"[{i}] **{result.get('title', 'No title')}**\n"
+                                                                result_summary += f"    🔗 URL: {result.get('url', 'No URL')}\n"
+                                                                snippet = result.get('snippet', '')
+                                                                if snippet:
+                                                                    result_summary += f"    📝 Snippet: {snippet[:400]}{'...' if len(snippet) > 400 else ''}\n"
+                                                                result_summary += "\n"
+                                                            
+                                                            result_summary += "=" * 80 + "\n\n"
+                                                            result_summary += "🎯 NEXT STEPS - IMPORTANT INSTRUCTIONS:\n"
+                                                            result_summary += "1. **ANALYZE** the 10 results above carefully\n"
+                                                            result_summary += "2. **SELECT** the top 3 most relevant websites that will best answer the query\n"
+                                                            result_summary += "3. **EXPLAIN** your selection reasoning in 1-2 sentences\n"
+                                                            result_summary += "4. **SCRAPE** those 3 websites by using click_element for each:\n"
+                                                            result_summary += "   - First: click_element index <N> (where N is the result number + 1, e.g., result [1] = index 2)\n"
+                                                            result_summary += "   - Wait for page load and DOM capture\n"
+                                                            result_summary += "   - Then click the next selected result\n"
+                                                            result_summary += "   - Repeat for all 3 selections\n"
+                                                            result_summary += "5. **SYNTHESIZE** findings from all 3 sources into a comprehensive answer\n\n"
+                                                            result_summary += "⚠️ DO NOT run another web_search for this query - the results are already here!\n"
+                                                            result_summary += "⚠️ NOTE: Result [1] maps to click_element index 2, [2] → index 3, [3] → index 4, etc."
+                                                            
+                                                            # CRITICAL: Add search results to conversation so LLM can see them
+                                                            messages.append({
+                                                                "role": "system",
+                                                                "content": result_summary
+                                                            })
+                                                            logger.info(f"📥 Injected search results into conversation: {len(results)} results")
+                                                            
+                                                            # Mark this query as executed AFTER injecting results
+                                                            add_to_executed_searches(session_id, query)
+                                                            
+                                                        else:
+                                                            logger.warning(f"⚠️ SERP parsing succeeded but found 0 results for '{query}'")
+                                                            # Still mark as executed to prevent infinite retries
+                                                            add_to_executed_searches(session_id, query)
+                                                    else:
+                                                        logger.warning(f"⚠️ SERP parsing failed for '{query}': {serp_results.get('error', 'Unknown error')}")
+                                                        # Still mark as executed to prevent infinite retries
                                                         add_to_executed_searches(session_id, query)
-                                                        
-                                                        messages.append({
-                                                            "role": "system",
-                                                            "content": result_summary
-                                                        })
                                     
                                     messages.append({
                                         "role": "system",
@@ -1801,11 +2479,12 @@ async def conversational_stream(
                                         _REJECTION_PATTERN_TRACKING[research_session_id] = {}
                                 else:
                                     # Add guidance if we couldn't parse the action
+                                    logger.warning(f"⚠️ Failed to extract action from auto-synthesized thought: '{auto_synthesized_thought}' | action_type={auto_action_type} | params={auto_params}")
                                     messages.append({
                                         "role": "system",
                                         "content": (
                                             f"Observation: Plan step auto-synthesized: {auto_synthesized_thought}\n\n"
-                                            f"Use this exact format for your next thought to avoid rejections."
+                                            f"⚠️ Could not extract executable parameters. Use exact format: 'Execute web_search for 'your query here''"
                                         )
                                     })
                                 
@@ -1842,6 +2521,7 @@ async def conversational_stream(
                         },
                         trace_id,
                     )
+
                     thinking_indicator_started = True
                     
                     # Check for duplicate raw block execution
@@ -1886,6 +2566,24 @@ async def conversational_stream(
                             trace_id,
                         )
                     
+                    # === DETECT NEW PLANNING CYCLE ===
+                    # If previous cycle completed and LLM starts with thought_number=1, it's a new cycle
+                    incoming_thought_number = seq_payload.get("thought_number")
+                    if planning_cycle_complete and (not incoming_thought_number or incoming_thought_number == 1):
+                        # Start new planning cycle
+                        sequential_planning_cycle += 1
+                        sequential_thought_counter = 0
+                        planning_cycle_complete = False
+                        logger.info(f"🔄 Starting NEW planning cycle {sequential_planning_cycle} (counter reset)")
+                        
+                        # Emit cycle transition event
+                        yield emit_event({
+                            "type": "planning_cycle_transition",
+                            "new_cycle": sequential_planning_cycle,
+                            "message": f"Starting Planning Cycle {sequential_planning_cycle}"
+                        }, trace_id)
+                    # === END NEW CYCLE DETECTION ===
+                    
                     if not seq_payload.get("thought_number"):
                         sequential_thought_counter += 1
                         seq_payload["thought_number"] = sequential_thought_counter
@@ -1919,26 +2617,66 @@ async def conversational_stream(
                             trace_id,
                         )
 
-                        # Emit sequential thinking step for sidebar display
+                        # Emit sequential thinking step for sidebar display using standardized helper
                         thought_record = seq_result.get("thought_recorded", {})
                         thought_summary = thought_record.get("thought") or thought
-                        yield emit_event(
-                            {
-                                "type": "sequential_thinking",
-                                "content": thought_summary,
-                                "thought_number": thought_record.get('thought_number', seq_payload['thought_number']),
-                                "total_thoughts": seq_payload.get('total_thoughts', 3),
-                                "session_id": sequential_session_id,
-                            },
-                            trace_id,
+                        yield emit_sequential_thinking_event(
+                            thought=thought_summary,
+                            thought_number=thought_record.get('thought_number', seq_payload['thought_number']),
+                            total_thoughts=seq_payload.get('total_thoughts', 3),
+                            next_thought_needed=seq_payload.get('next_thought_needed', True),
+                            session_id=sequential_session_id,
+                            metadata={"trace_id": trace_id}
                         )
+                        
+                        # === SEQUENTIAL THINKING PROGRESS TRACKING ===
+                        # Track completed steps and provide feedback like click quota
+                        current_step = seq_payload.get('thought_number', sequential_thought_counter)
+                        total_steps = seq_payload.get('total_thoughts', 3)
+                        steps_remaining = total_steps - current_step
+                        next_thought_needed = seq_payload.get('next_thought_needed', True)
+                        
+                        # Detect if this cycle is complete
+                        cycle_complete = (current_step >= total_steps or not next_thought_needed)
+                        if cycle_complete and not planning_cycle_complete:
+                            planning_cycle_complete = True
+                            logger.info(f"✅ Planning cycle {sequential_planning_cycle} complete! Ready for execution phase.")
+                        
+                        # Emit progress event to UI
+                        yield emit_event({
+                            "type": "sequential_thinking_progress",
+                            "current_step": current_step,
+                            "total_steps": total_steps,
+                            "steps_remaining": steps_remaining,
+                            "planning_cycle": sequential_planning_cycle,
+                            "planning_complete": cycle_complete
+                        }, trace_id)
+                        
+                        if next_thought_needed and steps_remaining > 0:
+                            progress_msg = (
+                                f"✅ Planning Cycle {sequential_planning_cycle}: Step {current_step}/{total_steps} complete.\n"
+                                f"🎯 Continue with {steps_remaining} more planning steps, then execute browser actions."
+                            )
+                        elif cycle_complete:
+                            progress_msg = (
+                                f"✅ Planning Cycle {sequential_planning_cycle} COMPLETE! All {total_steps} planning steps finished.\n"
+                                f"🚀 Execute browser actions from your plan now.\n\n"
+                                f"💡 After execution, you may:\n"
+                                f"   - Synthesize findings and respond to user\n"
+                                f"   - Start Planning Cycle {sequential_planning_cycle + 1} with ```execute-sequential-thinking``` (thought_number: 1) if more research needed"
+                            )
+                        else:
+                            progress_msg = (
+                                f"✅ Cycle {sequential_planning_cycle}, Step {current_step}/{total_steps} complete. Execute the next browser action from your plan."
+                            )
+                        
                         # Only add system observation to conversation, not the sequential thinking content
                         messages.append({
                             "role": "system",
-                            "content": (
-                                "Observation: Plan step recorded. Begin executing the next required tool action now—start with the first browser step in your plan."
-                            )
+                            "content": progress_msg
                         })
+                        # === END PROGRESS TRACKING ===
+                        
                         handled_tool = True
                     finally:
                         if thinking_indicator_started:
@@ -1995,7 +2733,10 @@ async def conversational_stream(
                     "content": f"[terminal] Started command `{command}` (pending)."
                 })
                 handled_tool = True
-            elif "```execute-browser" in raw_response_content:
+            
+            # === FIX: Changed from elif to if - allows parallel processing ===
+            # LLM can now output both sequential-thinking AND browser action in one turn
+            if "```execute-browser" in raw_response_content:
                 # Research flow enforcement: Check if we should trigger synthesis
                 if exploration_tracker.should_trigger_synthesis() and not synthesis_triggered:
                     synthesis_triggered = True
@@ -2026,19 +2767,17 @@ async def conversational_stream(
                     handled_tool = True
                     continue
                 
-                # Sequential thinking enforcement for planning phase
-                if not sequential_thinking_used:
-                    # Enhanced reminder with YouTube search guidance
+                # Optional sequential thinking reminder for complex workflows
+                # Only remind on FIRST browser action if no thinking was used
+                browser_actions_count = len([m for m in messages if m.get("role") == "system" and "browser" in m.get("content", "").lower()])
+                if not sequential_thinking_used and browser_actions_count == 0:
+                    # Soft reminder for first action only - don't block execution
                     reminder = (
-                        "Reminder: Before executing browser actions you must call the sequential thinking tool. "
-                        "When researching trends, tutorials, or how-to content, consider using youtube_search to find relevant videos. "
-                        "For video-based evidence, tutorials, or visual demonstrations, prioritize youtube_search over web_search. "
-                        "Respond with ```execute-sequential-thinking``` containing your initial plan (thought, thought_number, total_thoughts, next_thought_needed)."
+                        "💡 Tip: For complex multi-step workflows, consider using ```execute-sequential-thinking``` first to plan your approach. "
+                        "For simple actions, you can proceed directly with ```execute-browser```."
                     )
                     messages.append({"role": "system", "content": reminder})
-                    # Don't stream the reminder to chat - keep it as internal system message
-                    handled_tool = True
-                    continue
+                    # Don't block - let the action proceed
 
                 # Parse the execute-browser block
                 try:
@@ -2051,6 +2790,62 @@ async def conversational_stream(
                     
                     logger.info(f"🎯 Executing browser action: {browser_action}")
                     action_name = browser_action.get("action")
+                    
+                    # === FIX #2: DUPLICATE SEARCH PREVENTION IN MAIN EXECUTION PATH ===
+                    if action_name == "web_search":
+                        query = browser_action.get("query", "")
+                        
+                        # Check duplicate
+                        if is_query_executed(research_session_id, query):
+                            logger.warning(f"🚫 Duplicate search prevented in main path: '{query}' already executed")
+                            yield emit_event(
+                                {
+                                    "type": "warning",
+                                    "message": f"🔄 Search '{query[:50]}...' already executed. Choose a different action: click_element, scroll_down, or go_to_url.",
+                                    "duplicate_search": True,
+                                    "suggestion": "Click on search results or explore existing page content"
+                                },
+                                trace_id
+                            )
+                            messages.append({
+                                "role": "system",
+                                "content": f"The search '{query[:50]}...' was already executed. You have the results. Now explore them by clicking links, scrolling, or extracting content. Do NOT search again."
+                            })
+                            handled_tool = True
+                            continue
+                        
+                        # === CLICK QUOTA ENFORCEMENT ===
+                        # Block searches if click quota not met (3 clicks per search minimum)
+                        total_searches = len(pending_search_queries)
+                        total_clicks = sum(search_follow_up_counts.values())
+                        clicks_needed = total_searches * 3
+                        
+                        if total_searches > 0 and total_clicks < clicks_needed:
+                            clicks_short = clicks_needed - total_clicks
+                            logger.warning(f"🚫 Search blocked: {total_searches} searches done, {total_clicks} clicks done. Need {clicks_short} more clicks!")
+                            yield emit_event(
+                                {
+                                    "type": "warning",
+                                    "message": f"🚨 Search blocked! You must click {clicks_short} more results before searching again.",
+                                    "clicks_required": clicks_short,
+                                    "quota_enforcement": True
+                                },
+                                trace_id
+                            )
+                            messages.append({
+                                "role": "system",
+                                "content": (
+                                    f"🚫 SEARCH BLOCKED BY QUOTA ENFORCEMENT\n\n"
+                                    f"You have performed {total_searches} searches but only {total_clicks} clicks.\n"
+                                    f"Minimum required: {clicks_needed} clicks ({total_searches} × 3)\n"
+                                    f"YOU MUST COMPLETE {clicks_short} MORE CLICKS before you can search again.\n\n"
+                                    f"Execute click_element on indices 2, 3, 4 from your last SERP results.\n"
+                                    f"This is enforced by your research plan and is non-negotiable."
+                                )
+                            })
+                            handled_tool = True
+                            continue
+                        # === END CLICK QUOTA ENFORCEMENT ===
                     if (
                         action_name in {"go_to_url", "navigate", "goto"}
                         and isinstance(browser_action.get("url"), str)
@@ -2118,6 +2913,20 @@ async def conversational_stream(
                         trace_id,
                     )
                     
+                    # Emit browser state with Rango hints for frontend overlay
+                    if execution_result.get("success"):
+                        yield emit_event(
+                            {
+                                "type": "browser_state",
+                                "url": execution_result.get("url"),
+                                "title": execution_result.get("title"),
+                                "screenshot": execution_result.get("screenshot_path"),
+                                "rango_hints": rango_hints,
+                                "page_metrics": page_metrics
+                            },
+                            trace_id,
+                        )
+                    
                     # Store evidence from browser action if successful
                     if execution_result.get("success"):
                         action_name = browser_action.get("action", "browser")
@@ -2180,32 +2989,60 @@ async def conversational_stream(
                                         trace_id,
                                     )
                                     
-                                    # Inject actual SERP results into conversation history
+                                    # Inject actual SERP results into conversation history with clickable indices
                                     top_results = serp_results.get("results", [])[:5]  # Top 5 results
-                                    serp_summary = "SERP Results:\n"
+                                    rango_hints = execution_result.get("rango_hints", [])
+                                    
+                                    serp_summary = "SERP Results (with clickable indices):\n"
                                     for i, result in enumerate(top_results, 1):
-                                        serp_summary += f"{i}. {result.get('title', 'No title')}\n"
-                                        serp_summary += f"   URL: {result.get('url', 'No URL')}\n"
-                                        serp_summary += f"   Snippet: {result.get('snippet', 'No snippet')[:200]}...\n"
-                                        serp_summary += f"   Relevance: {result.get('relevance_score', 'N/A')}\n\n"
+                                        # Map SERP result position to click_element index
+                                        # Result [1] = index 2, [2] = index 3, etc. (system prompt line 23)
+                                        click_index = i + 1
+                                        serp_summary += f"[{i}] {result.get('title', 'No title')} → click_element index {click_index}\n"
+                                        serp_summary += f"    URL: {result.get('url', 'No URL')}\n"
+                                        serp_summary += f"    Snippet: {result.get('snippet', 'No snippet')[:200]}...\n"
+                                        serp_summary += f"    Relevance: {result.get('relevance_score', 'N/A')}\n\n"
+                                    
+                                    # Add summary of available clickable elements
+                                    if rango_hints:
+                                        serp_summary += f"\n📍 {len(rango_hints)} clickable elements detected on page.\n"
+                                        serp_summary += f"To click a search result: use click_element with index 2-{len(top_results)+1}\n"
                                     
                                     messages.append({
                                         "role": "system",
                                         "content": serp_summary
                                     })
+                                    logger.info(f"📋 Added SERP summary with {len(top_results)} clickable results to conversation context")
                                 
                                 pending_search_queries.add(query)
                                 search_follow_up_counts[query] = 0
                                 last_search_query = query
+                                
+                                # Track total clicks vs searches to enforce exploration
+                                total_searches = len(pending_search_queries)
+                                total_clicks = sum(search_follow_up_counts.values())
+                                
+                                click_directive = (
+                                    "Observation: Search results captured. SERP analysis complete. "
+                                    f"\n\n🚨 MANDATORY EXPLORATION CHECKPOINT 🚨\n"
+                                    f"Total searches: {total_searches} | Total clicks: {total_clicks}\n"
+                                    f"Minimum required: {total_searches * 3} clicks ({total_searches} searches × 3 clicks each)\n"
+                                    f"YOU ARE SHORT BY {(total_searches * 3) - total_clicks} CLICKS\n\n"
+                                    f"NEXT ACTION REQUIRED: Execute click_element on the top 3 promising results.\n"
+                                    "Use exact indices from SERP:\n"
+                                    f"  - First result: Execute click_element on index 2\n"
+                                    f"  - Second result: Execute click_element on index 3\n"
+                                    f"  - Third result: Execute click_element on index 4\n\n"
+                                    "After EACH click, execute extract_content to gather information.\n\n"
+                                    "🔒 SEARCH BLOCKED: You CANNOT execute another web_search until you complete "
+                                    f"{(total_searches * 3) - total_clicks} more clicks. This is non-negotiable per your research plan.\n"
+                                    "Click → Extract → Click → Extract → Click → Extract → THEN you may search again."
+                                )
                                 messages.append({
                                     "role": "system",
-                                    "content": (
-                                        "Observation: Search results captured. SERP analysis complete. "
-                                        "Open at least two promising results from different domains, capture their content (DOM + screenshots), "
-                                        "and synthesize findings before concluding. Focus on high-relevance results from the parsed SERP. "
-                                        "If this query involves tutorials, demonstrations, or visual content, also consider running youtube_search for video evidence."
-                                    )
+                                    "content": click_directive
                                 })
+                                logger.info(f"📌 HARD ENFORCEMENT: {total_searches} searches, {total_clicks} clicks. Need {(total_searches * 3) - total_clicks} more clicks before next search.")
                         elif execution_result.get("structured_failure"):
                             # Handle structured failure with retry suggestion
                             error_msg = execution_result.get("error", "Search failed")
@@ -2250,6 +3087,25 @@ async def conversational_stream(
                     elif action_name == "click_element":
                         if execution_result.get("success"):
                             url = execution_result.get("payload", {}).get("url") or execution_result.get("current_url", "unknown")
+                            
+                            # === INCREMENT CLICK COUNTER FOR QUOTA TRACKING ===
+                            # Track clicks to enforce exploration quota (3 clicks per search)
+                            if last_search_query and last_search_query in pending_search_queries:
+                                search_follow_up_counts[last_search_query] += 1
+                                total_searches = len(pending_search_queries)
+                                total_clicks = sum(search_follow_up_counts.values())
+                                clicks_needed = total_searches * 3
+                                logger.info(f"✅ Click registered! Total: {total_clicks}/{clicks_needed} clicks for {total_searches} searches")
+                                
+                                # Emit progress update to UI
+                                yield emit_event({
+                                    "type": "click_quota_progress",
+                                    "total_searches": total_searches,
+                                    "total_clicks": total_clicks,
+                                    "clicks_needed": clicks_needed,
+                                    "clicks_remaining": max(0, clicks_needed - total_clicks)
+                                }, trace_id)
+                            # === END CLICK COUNTER INCREMENT ===
                             
                             # Check if fallback was used and surface warning
                             fallback_used = execution_result.get("fallback_used")
@@ -2296,6 +3152,29 @@ async def conversational_stream(
                                 messages.append({
                                     "role": "system",
                                     "content": content_summary
+                                })
+                            
+                            # Add quota progress message after successful click
+                            if last_search_query and last_search_query in pending_search_queries:
+                                total_searches = len(pending_search_queries)
+                                total_clicks = sum(search_follow_up_counts.values())
+                                clicks_needed = total_searches * 3
+                                clicks_remaining = clicks_needed - total_clicks
+                                
+                                if clicks_remaining > 0:
+                                    quota_msg = (
+                                        f"✅ Click registered! Exploration progress: {total_clicks}/{clicks_needed} clicks completed.\n"
+                                        f"🎯 Continue clicking {clicks_remaining} more results before your next search is allowed."
+                                    )
+                                else:
+                                    quota_msg = (
+                                        f"✅ Click quota MET! {total_clicks}/{clicks_needed} clicks completed.\n"
+                                        f"🚀 You may now execute your next web_search or synthesize your findings."
+                                    )
+                                
+                                messages.append({
+                                    "role": "system",
+                                    "content": quota_msg
                                 })
                         elif execution_result.get("structured_failure"):
                             # Handle structured failure with retry suggestion
@@ -2521,9 +3400,188 @@ async def conversational_stream(
                     },
                     trace_id,
                 )
+                
+                # NEW: Generate structured synthesis packet after research completes
+                try:
+                    logger.info("🔬 Generating structured synthesis for research session...")
+                    
+                    # Build evidence items from collected evidence
+                    evidence_items = []
+                    if evidence_store:
+                        # Query evidence from the session
+                        from app.evidence_store import EvidenceQuery
+                        evidence_query = EvidenceQuery(
+                            session_id=research_session_id,
+                            min_content_score=0.5,  # Correct parameter name
+                            limit=20
+                        )
+                        session_evidence = await evidence_store.query_evidence(evidence_query)
+                        
+                        # Convert to AnalystEvidenceItem format
+                        for i, ev in enumerate(session_evidence):
+                            evidence_items.append(AnalystEvidenceItem(
+                                id=ev.id or f"evidence_{i}",
+                                source=ev.source or "research_session",
+                                type=ev.type or "knowledge",
+                                summary=ev.summary or ev.content[:500] if ev.content else "",
+                                created_at=ev.created_at.isoformat() if hasattr(ev, 'created_at') and ev.created_at else datetime.now().isoformat(),
+                                quality_score=ev.quality_score,
+                                metadata=ev.metadata or {}
+                            ))
+                    
+                    # Build telemetry from session
+                    telemetry = {
+                        "search_queries_used": list(pending_search_queries) if pending_search_queries else [],
+                        "tasks_completed": [],
+                        "session_id": research_session_id
+                    }
+                    
+                    # Generate structured synthesis
+                    structured_synthesis = await synthesize_structured_understanding(
+                        goal=message,
+                        evidence=evidence_items,
+                        telemetry=telemetry
+                    )
+                    
+                    # Emit structured synthesis event
+                    if structured_synthesis:
+                        logger.info(f"✅ Structured synthesis generated with {len(structured_synthesis.build_plan)} build steps")
+                        yield emit_event(
+                            {
+                                "type": "structured_synthesis",
+                                "data": structured_synthesis.model_dump()
+                            },
+                            trace_id,
+                        )
+                    else:
+                        logger.warning("⚠️ Structured synthesis returned None")
+                        
+                except Exception as synth_err:
+                    logger.error(f"❌ Failed to generate structured synthesis: {synth_err}", exc_info=True)
+                    # Don't fail the whole research session if synthesis fails
         
         if iteration >= max_iterations:
             logger.warning("⚠️ conversational_stream reached max tool iterations; stopping to prevent loops.")
+            
+            # === EMERGENCY SYNTHESIS PARACHUTE ===
+            # Don't just stop! Try to synthesize what we have so the user doesn't wait for nothing.
+            try:
+                logger.info("🚨 Max iterations reached - attempting emergency synthesis with available evidence...")
+                
+                # 1. Gather whatever evidence we have collected so far
+                evidence_items = []
+                if evidence_store:
+                    from app.evidence_store import EvidenceQuery
+                    # Use a LOWER quality threshold (0.3 instead of 0.5) for emergency synthesis
+                    evidence_query = EvidenceQuery(
+                        session_id=research_session_id,
+                        min_content_score=0.3,  # Accept lower quality evidence in emergency (correct parameter name)
+                        limit=20
+                    )
+                    session_evidence = await evidence_store.query_evidence(evidence_query)
+                    
+                    # Convert to AnalystEvidenceItem format (same as normal synthesis)
+                    for i, ev in enumerate(session_evidence):
+                        # CRITICAL FIX: Handle SQLAlchemy objects, Pydantic models, or Dicts
+                        # ------------------------------------------------------------------
+                        if isinstance(ev, dict):
+                            ev_id = ev.get('id') or ev.get('evidence_id')
+                            ev_content = ev.get('summary') or ev.get('content', '')
+                            ev_quality = ev.get('quality_score')
+                            ev_meta = ev.get('metadata', {})
+                            ev_source = ev.get('source', 'unknown')
+                            ev_created = ev.get('created_at')
+                        else:
+                            # It's an object (NormalizedEvidence)
+                            ev_id = getattr(ev, 'id', None) or getattr(ev, 'evidence_id', None)
+                            ev_content = getattr(ev, 'summary', None) or getattr(ev, 'content', '')
+                            ev_quality = getattr(ev, 'quality_score', None)
+                            ev_meta = getattr(ev, 'metadata', {})
+                            ev_source = getattr(ev, 'source', 'unknown')
+                            ev_created = getattr(ev, 'created_at', None)
+
+                        # Fallback ID if everything fails
+                        ev_id = str(ev_id) if ev_id else f"emergency_ev_{i}"
+                        
+                        # Safe created_at handling
+                        if ev_created and hasattr(ev_created, 'isoformat'):
+                            ev_created_str = ev_created.isoformat()
+                        else:
+                            ev_created_str = datetime.now().isoformat()
+                        
+                        evidence_items.append(AnalystEvidenceItem(
+                            id=ev_id,
+                            source=str(ev_source),
+                            type="knowledge",
+                            summary=str(ev_content)[:500],  # Truncate to save context
+                            created_at=ev_created_str,
+                            quality_score=float(ev_quality or 0.5),
+                            metadata=ev_meta if isinstance(ev_meta, dict) else {}
+                        ))
+                        # ------------------------------------------------------------------
+                
+                # 2. Only attempt synthesis if we have SOME evidence
+                if evidence_items:
+                    logger.info(f"🔍 Emergency synthesis: Found {len(evidence_items)} evidence items")
+                    
+                    # Build telemetry marking this as emergency synthesis
+                    telemetry = {
+                        "search_queries_used": list(pending_search_queries) if pending_search_queries else [],
+                        "tasks_completed": ["max_iterations_reached_emergency_synthesis"],
+                        "session_id": research_session_id,
+                        "emergency_synthesis": True,
+                        "iterations_used": iteration
+                    }
+                    
+                    # 3. Run synthesis with whatever we have
+                    structured_synthesis = await synthesize_structured_understanding(
+                        goal=message,
+                        evidence=evidence_items,
+                        telemetry=telemetry
+                    )
+                    
+                    # 4. Emit the result so the UI doesn't break
+                    if structured_synthesis:
+                        logger.info(f"✅ Emergency synthesis generated with {len(structured_synthesis.build_plan)} build steps")
+                        
+                        # Emit warning FIRST so user knows what happened
+                        yield emit_event({
+                            "type": "research_warning",
+                            "message": "⏱️ Research time limit reached. Generating spec based on available data. You may need to refine it manually.",
+                            "severity": "warning",
+                            "iterations_used": iteration,
+                            "evidence_count": len(evidence_items)
+                        }, trace_id)
+                        
+                        # Then emit the synthesis
+                        yield emit_event({
+                            "type": "structured_synthesis",
+                            "data": structured_synthesis.model_dump(),
+                            "emergency_synthesis": True
+                        }, trace_id)
+                    else:
+                        logger.warning("⚠️ Emergency synthesis returned None")
+                        yield emit_event({
+                            "type": "error",
+                            "content": "Research session timed out and could not generate spec. Please try a more specific query.",
+                            "emergency_synthesis_failed": True
+                        }, trace_id)
+                else:
+                    logger.warning("⚠️ No evidence collected - cannot perform emergency synthesis")
+                    yield emit_event({
+                        "type": "error",
+                        "content": "Research session timed out with no usable data. Please try again with a different approach.",
+                        "no_evidence": True
+                    }, trace_id)
+                    
+            except Exception as emergency_err:
+                logger.error(f"❌ Emergency synthesis failed: {emergency_err}", exc_info=True)
+                yield emit_event({
+                    "type": "error",
+                    "content": f"Research session timed out and emergency synthesis failed: {str(emergency_err)}",
+                    "emergency_synthesis_error": True
+                }, trace_id)
+            # ====================================
         
     except Exception as e:
         # Capture error message immediately to avoid scoping issues

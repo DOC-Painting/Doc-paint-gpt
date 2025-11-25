@@ -517,6 +517,13 @@ class EvidenceStore:
                     if evidence.evidence_id not in existing_ids:
                         results.append(evidence)
             
+            # FALLBACK: If databases return no results but we have session_id, try cache
+            if not results and query.session_id:
+                cache_results = await self._query_cache(query)
+                results.extend(cache_results)
+                if cache_results:
+                    logger.info(f"🔄 Using cache fallback for session {query.session_id}: {len(cache_results)} evidence items")
+            
             # Apply limit and offset
             if query.limit:
                 start = query.offset or 0
@@ -639,6 +646,71 @@ class EvidenceStore:
         except Exception as e:
             logger.error(f"❌ Neo4j query failed: {e}")
             return []
+    
+    async def _query_cache(self, query: EvidenceQuery) -> List[NormalizedEvidence]:
+        """Query evidence from in-memory cache as fallback"""
+        try:
+            results = []
+            
+            # If we have a session_id, get evidence IDs from session cache
+            if query.session_id and query.session_id in self.session_cache:
+                evidence_ids = self.session_cache[query.session_id]
+                
+                # Get evidence objects from evidence_cache
+                for evidence_id in evidence_ids:
+                    if evidence_id in self.evidence_cache:
+                        evidence = self.evidence_cache[evidence_id]
+                        
+                        # Apply basic filters
+                        if self._evidence_matches_query(evidence, query):
+                            results.append(evidence)
+            
+            logger.debug(f"🔍 Cache query returned {len(results)} results")
+            return results
+            
+        except Exception as e:
+            logger.error(f"❌ Cache query failed: {e}")
+            return []
+    
+    def _evidence_matches_query(self, evidence: NormalizedEvidence, query: EvidenceQuery) -> bool:
+        """Check if evidence matches query criteria"""
+        # Check session_id
+        if query.session_id and not self._has_session_relationship(evidence.evidence_id, query.session_id):
+            return False
+        
+        # Check evidence types
+        if query.evidence_types and evidence.normalized_type not in query.evidence_types:
+            return False
+        
+        # Check domains
+        if query.domains and evidence.domain not in query.domains:
+            return False
+        
+        # Check content quality
+        if query.content_quality and evidence.content_quality != query.content_quality:
+            return False
+        
+        # Check content score range
+        if query.min_content_score is not None and evidence.content_score < query.min_content_score:
+            return False
+        
+        if query.max_content_score is not None and evidence.content_score > query.max_content_score:
+            return False
+        
+        # Check search terms (basic implementation)
+        if query.search_terms:
+            content_lower = evidence.content.lower()
+            title_lower = evidence.title.lower()
+            for term in query.search_terms:
+                if term.lower() not in content_lower and term.lower() not in title_lower:
+                    return False
+        
+        return True
+    
+    def _has_session_relationship(self, evidence_id: str, session_id: str) -> bool:
+        """Check if evidence has session relationship in cache"""
+        return (session_id in self.session_cache and
+                evidence_id in self.session_cache[session_id])
     
     async def create_relationship(self, source_id: str, target_id: str, relationship_type: str) -> bool:
         """Create relationship between evidence items in Neo4j"""

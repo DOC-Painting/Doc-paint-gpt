@@ -6,6 +6,7 @@ ensuring consistent file operations and real-time UI coordination.
 """
 
 import re
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from datetime import datetime
@@ -19,8 +20,24 @@ class TodoFileManager:
     
     def __init__(self):
         self.editor = StrReplaceEditor()
-        self.base_session_path = Path("/workspace/manus_sessions")
-        self.base_session_path.mkdir(parents=True, exist_ok=True)
+
+        # Determine where to persist Manus session artifacts.
+        # Prefer MANUS_SESSION_PATH, fall back to /workspace, then to ~/manus_sessions.
+        default_session_path = Path(os.getenv("MANUS_SESSION_PATH", "/workspace/manus_sessions"))
+        fallback_session_path = Path.home() / "manus_sessions"
+
+        self.base_session_path = default_session_path
+
+        try:
+            self.base_session_path.mkdir(parents=True, exist_ok=True)
+        except PermissionError:
+            logger.warning(
+                "Unable to create session directory at %s due to permission error. Falling back to %s",
+                self.base_session_path,
+                fallback_session_path,
+            )
+            self.base_session_path = fallback_session_path
+            self.base_session_path.mkdir(parents=True, exist_ok=True)
 
         self.status_markers = {
             "PENDING": "[ ]",

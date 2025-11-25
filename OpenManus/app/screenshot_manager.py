@@ -71,13 +71,15 @@ class ScreenshotManager:
     
     async def analyze_screenshot(self,
                                 screenshot_path: str,
-                                prompt: str = "Describe what you see in this webpage screenshot. Focus on interactive elements, navigation, and content structure.") -> Dict[str, Any]:
+                                prompt: str = "Describe what you see in this webpage screenshot.",
+                                image_data: Optional[bytes] = None) -> Dict[str, Any]:
         """
-        Analyze screenshot using qwen3-vl:4b
+        Analyze screenshot using qwen3-vl:4b with enhanced overlay element recognition
         
         Args:
-            screenshot_path: Path to screenshot file
+            screenshot_path: Path to screenshot file (for reference/fallback)
             prompt: Analysis prompt for vision model
+            image_data: Optional raw bytes (avoids re-reading from disk)
             
         Returns:
             Dict with analysis results and metadata
@@ -87,36 +89,72 @@ class ScreenshotManager:
             print(f"   Path: {screenshot_path}")
             print(f"   Prompt: {prompt[:80]}...")
             
-            # Read image as base64
-            with open(screenshot_path, 'rb') as f:
-                image_data = f.read()
-            image_b64 = base64.b64encode(image_data).decode()
+            # Enhanced prompt for overlay element recognition
+            # UPDATED for v7 Overlay (Floating Shoulder Badges)
+            enhanced_prompt = prompt
+            if "numbered elements" not in prompt.lower() and "rango" not in prompt.lower():
+                enhanced_prompt = (
+                    f"{prompt} Pay attention to the interactive elements marked with "
+                    f"outlined bounding boxes and numbered badges (e.g., '1', '2') "
+                    f"floating to the right of elements like notification bubbles."
+                )
             
-            # Call vision model
-            response = await self.ollama_client.chat(
-                model='qwen3-vl:4b',
-                messages=[{
-                    'role': 'user',
-                    'content': prompt,
-                    'images': [image_b64]
-                }]
-            )
+            # Use provided bytes or read from disk
+            if image_data:
+                image_b64 = base64.b64encode(image_data).decode()
+            else:
+                with open(screenshot_path, 'rb') as f:
+                    file_content = f.read()
+                image_b64 = base64.b64encode(file_content).decode()
+            
+            print(f"🖼️ Sending {len(image_b64)} chars base64 image to vision model")
+            
+            # Call vision model with timeout
+            try:
+                response = await asyncio.wait_for(
+                    self.ollama_client.chat(
+                        model='qwen3-vl:4b',
+                        messages=[{
+                            'role': 'user',
+                            'content': enhanced_prompt,
+                            'images': [image_b64]
+                        }]
+                    ),
+                    timeout=60.0  # 60 second timeout for vision processing
+                )
+            except asyncio.TimeoutError:
+                print("❌ Vision analysis timed out after 60 seconds")
+                return {
+                    'success': False,
+                    'screenshot_path': screenshot_path,
+                    'error': 'Vision analysis timed out',
+                    'timestamp': datetime.now().isoformat()
+                }
             
             analysis = response.message.content
             
             print(f"✅ Vision analysis complete ({len(analysis)} chars)")
+            # print(f"📝 Analysis preview: {analysis[:200]}...")
+            
+            # Check if overlay elements were detected
+            overlay_detected = any(keyword in analysis.lower() for keyword in
+                                  ['number', 'numbered', 'rango', 'overlay', 'badge', 'box', 'hint', 'element 1', 'element 2'])
             
             return {
                 'success': True,
                 'screenshot_path': screenshot_path,
-                'prompt': prompt,
+                'prompt': enhanced_prompt,
                 'analysis': analysis,
                 'model': 'qwen3-vl:4b',
-                'timestamp': datetime.now().isoformat()
+                'timestamp': datetime.now().isoformat(),
+                'overlay_elements_detected': overlay_detected,
+                'analysis_length': len(analysis)
             }
             
         except Exception as e:
             print(f"❌ Vision analysis failed: {e}")
+            import traceback
+            print(f"🔍 Stack trace: {traceback.format_exc()}")
             return {
                 'success': False,
                 'screenshot_path': screenshot_path,
@@ -146,12 +184,14 @@ class ScreenshotManager:
         if analysis_prompt is None:
             analysis_prompt = f"Analyze this {description if description else 'webpage'} screenshot. Describe the layout, interactive elements, and content."
         
-        result = await self.analyze_screenshot(screenshot_path, analysis_prompt)
+        # Pass image_data directly to avoid re-reading the file
+        result = await self.analyze_screenshot(screenshot_path, analysis_prompt, image_data=image_data)
         return result
 
 
 # Global instance
 _screenshot_manager = None
+
 
 def get_screenshot_manager() -> ScreenshotManager:
     """Get or create global screenshot manager instance"""
@@ -159,20 +199,3 @@ def get_screenshot_manager() -> ScreenshotManager:
     if _screenshot_manager is None:
         _screenshot_manager = ScreenshotManager()
     return _screenshot_manager
-
-
-# Example usage:
-"""
-from screenshot_manager import get_screenshot_manager
-
-manager = get_screenshot_manager()
-
-# Capture and analyze
-result = await manager.capture_and_analyze(
-    image_data=screenshot_bytes,
-    description="homepage",
-    analysis_prompt="What buttons can I click on this page?"
-)
-
-print(f"Analysis: {result['analysis']}")
-"""

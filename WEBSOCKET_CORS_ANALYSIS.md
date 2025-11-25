@@ -18,7 +18,7 @@ async def terminal_websocket_endpoint(websocket: WebSocket):
 - ✅ Accepts WebSocket connections
 - ✅ Proper error handling (WebSocketDisconnect, ConnectionResetError)
 - ✅ Bidirectional communication (docker ↔ websocket ↔ frontend)
-- ✅ Cleanup on disconnect (lines 834-842)
+
 
 ### Frontend (TerminalTab.jsx)
 ```javascript

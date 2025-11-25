@@ -403,14 +403,14 @@ class LLM:
         self,
         messages: List[Union[dict, Message]],
         system_msgs: Optional[List[Union[dict, Message]]] = None,
-        stream: bool = True,
+        stream: bool = False,
         temperature: Optional[float] = None,
     ) -> str:
         """
         Send a prompt to the LLM and get the response.
 
         Args:
-            messages: List of conversation messages
+            messages: List of conversation messages (or a string that will be converted)
             system_msgs: Optional system messages to prepend
             stream (bool): Whether to stream the response
             temperature (float): Sampling temperature for the response
@@ -425,6 +425,9 @@ class LLM:
             Exception: For unexpected errors
         """
         try:
+            # Handle string input by converting to message list
+            if isinstance(messages, str):
+                messages = [{"role": "user", "content": messages}]
             # Check if the model supports images (exact match or prefix match for variants)
             supports_images = (
                 self.model in MULTIMODAL_MODELS or
@@ -606,17 +609,22 @@ class LLM:
         messages: List[Union[dict, Message]],
         system_msgs: Optional[List[Union[dict, Message]]] = None,
         temperature: Optional[float] = None,
+        tools: Optional[List[dict]] = None,
+        tool_choice: TOOL_CHOICE_TYPE = ToolChoice.AUTO,  # type: ignore
     ):
         """
-        Stream responses from the LLM chunk by chunk.
+        Stream responses from the LLM chunk by chunk (HYBRID: supports both text and tool calls).
         
         Args:
             messages: List of conversation messages
             system_msgs: Optional system messages to prepend
             temperature: Sampling temperature for the response
+            tools: Optional list of tool definitions for function calling
+            tool_choice: Tool choice strategy (auto, none, required, or specific tool)
             
         Yields:
             str: Individual chunks of the response as they arrive
+            dict: Tool call chunks when tools are used
         """
         try:
             supports_images = (
@@ -632,6 +640,11 @@ class LLM:
 
             input_tokens = self.count_message_tokens(messages)
             
+            # Add tool tokens if tools provided
+            if tools:
+                tools_tokens = sum(self.count_tokens(str(tool)) for tool in tools)
+                input_tokens += tools_tokens
+            
             if not self.check_token_limit(input_tokens):
                 error_message = self.get_limit_error_message(input_tokens)
                 raise TokenLimitExceeded(error_message)
@@ -640,6 +653,12 @@ class LLM:
                 "model": self.model,
                 "messages": messages,
             }
+
+            # Add tools if provided (HYBRID mode)
+            if tools:
+                params["tools"] = tools
+                if tool_choice and tool_choice != ToolChoice.AUTO:
+                    params["tool_choice"] = tool_choice
 
             if self.model in REASONING_MODELS:
                 params["max_completion_tokens"] = self.max_tokens
@@ -654,14 +673,56 @@ class LLM:
             response = await self.client.chat.completions.create(**params, stream=True)
             
             completion_text = ""
+            tool_calls_accumulator = {}  # Track tool calls across chunks
+            
             async for chunk in response:
-                chunk_message = chunk.choices[0].delta.content or ""
-                if chunk_message:
+                delta = chunk.choices[0].delta
+                
+                # Handle text content (backward compatible)
+                if delta.content:
+                    chunk_message = delta.content
                     completion_text += chunk_message
                     yield chunk_message
+                
+                # Handle tool calls (NEW: hybrid mode)
+                if delta.tool_calls:
+                    for tool_call_chunk in delta.tool_calls:
+                        idx = tool_call_chunk.index
+                        if idx not in tool_calls_accumulator:
+                            tool_calls_accumulator[idx] = {
+                                "id": tool_call_chunk.id or "",
+                                "type": "function",
+                                "function": {
+                                    "name": tool_call_chunk.function.name or "",
+                                    "arguments": ""
+                                }
+                            }
+                        
+                        # Accumulate function arguments
+                        if tool_call_chunk.function.arguments:
+                            tool_calls_accumulator[idx]["function"]["arguments"] += tool_call_chunk.function.arguments
+                        
+                        # Update name if provided
+                        if tool_call_chunk.function.name:
+                            tool_calls_accumulator[idx]["function"]["name"] = tool_call_chunk.function.name
+                        
+                        # Update id if provided
+                        if tool_call_chunk.id:
+                            tool_calls_accumulator[idx]["id"] = tool_call_chunk.id
+            
+            # Yield complete tool calls at the end if any
+            if tool_calls_accumulator:
+                yield {
+                    "tool_calls": list(tool_calls_accumulator.values()),
+                    "type": "tool_calls"
+                }
             
             # Estimate completion tokens after streaming
             completion_tokens = self.count_tokens(completion_text)
+            if tool_calls_accumulator:
+                # Add tokens for tool call JSON
+                for tc in tool_calls_accumulator.values():
+                    completion_tokens += self.count_tokens(str(tc))
             self.total_completion_tokens += completion_tokens
             
         except TokenLimitExceeded:
