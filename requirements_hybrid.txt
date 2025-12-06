@@ -26,7 +26,7 @@ boto3~=1.34.69                 # MetaGPT: AWS SDK version
 loguru==0.6.0                  # MetaGPT: Logging consistency
 rich==13.6.0                   # MetaGPT: Terminal formatting
 tenacity==8.2.3                # MetaGPT: Retry logic
-tqdm==4.66.2                   # MetaGPT: Progress bars
+tqdm==4.66.3                   # MetaGPT: Progress bars
 typer==0.9.0                   # MetaGPT: CLI framework
 
 # ============================================

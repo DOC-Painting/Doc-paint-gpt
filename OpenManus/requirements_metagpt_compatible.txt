@@ -19,7 +19,7 @@ beautifulsoup4==4.12.3     # MetaGPT uses exact version
 boto3~=1.34.69             # MetaGPT uses 1.34.x (downgrade from 1.37.x)
 gymnasium==0.29.1          # MetaGPT uses exact version
 rich==13.6.0               # MetaGPT uses exact version
-tqdm==4.66.2               # MetaGPT uses exact version
+tqdm==4.66.3               # MetaGPT uses exact version
 typer==0.9.0               # MetaGPT uses exact version
 typing-extensions==4.11.0  # MetaGPT uses exact version
 websockets>=10.0,<12.0     # MetaGPT range (downgrade from 15.x)
