@@ -21,7 +21,7 @@ typing-extensions==4.15.0      # OpenManus: Better type support
 # KEEP METAGPT VERSIONS (Core Compatibility)
 # ============================================
 aiofiles==23.2.1               # MetaGPT: Core async file operations
-aiohttp==3.8.6                 # MetaGPT: CRITICAL - 3.13.2 has breaking changes
+aiohttp==3.12.14                 # MetaGPT: CRITICAL - 3.13.2 has breaking changes
 boto3~=1.34.69                 # MetaGPT: AWS SDK version
 loguru==0.6.0                  # MetaGPT: Logging consistency
 rich==13.6.0                   # MetaGPT: Terminal formatting
