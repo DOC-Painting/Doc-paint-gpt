@@ -27,7 +27,7 @@ docker~=7.1.0              # Docker Python client (for container management)
 # ============================================
 playwright~=1.51.0         # Browser automation
 browser-use~=0.1.40        # AI browser control research framework
-crawl4ai~=0.6.3            # AI-powered web crawler
+crawl4ai~=0.8.6            # AI-powered web crawler
 
 # ============================================
 # BrowserGym Research Suite
@@ -46,7 +46,7 @@ duckduckgo_search~=7.5.3   # DuckDuckGo search
 # ============================================
 # MCP Protocol (Model Context Protocol)
 # ============================================
-mcp~=1.5.0                 # Model Context Protocol
+mcp~=1.27.0                 # Model Context Protocol
 httpx>=0.27.0              # HTTP client (if not in MetaGPT)
 
 # ============================================
@@ -54,7 +54,7 @@ httpx>=0.27.0              # HTTP client (if not in MetaGPT)
 # ============================================
 html2text~=2024.2.26       # HTML to markdown conversion
 unidiff~=0.7.5             # Diff parsing
-pillow>=10.4,<12.0         # Image processing (if not in MetaGPT)
+pillow>=10.4,<13.0         # Image processing (if not in MetaGPT)
 
 # ============================================
 # NOTES
