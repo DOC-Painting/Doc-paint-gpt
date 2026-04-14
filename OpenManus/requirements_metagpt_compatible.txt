@@ -14,12 +14,12 @@ tiktoken==0.7.0            # MetaGPT uses exact version (downgrade from 0.9.0)
 
 # Shared libraries - MetaGPT versions
 aiofiles==23.2.1           # MetaGPT uses exact version
-aiohttp==3.8.6             # MetaGPT uses exact version (MAJOR downgrade from 3.13.2)
+aiohttp==3.13.4             # MetaGPT uses exact version (MAJOR downgrade from 3.13.2)
 beautifulsoup4==4.12.3     # MetaGPT uses exact version
 boto3~=1.34.69             # MetaGPT uses 1.34.x (downgrade from 1.37.x)
 gymnasium==0.29.1          # MetaGPT uses exact version
 rich==13.6.0               # MetaGPT uses exact version
-tqdm==4.66.2               # MetaGPT uses exact version
+tqdm==4.66.3               # MetaGPT uses exact version
 typer==0.9.0               # MetaGPT uses exact version
 typing-extensions==4.11.0  # MetaGPT uses exact version
 websockets>=10.0,<12.0     # MetaGPT range (downgrade from 15.x)
@@ -30,7 +30,7 @@ websockets>=10.0,<12.0     # MetaGPT range (downgrade from 15.x)
 fastapi~=0.115.11
 uvicorn~=0.34.0
 sse-starlette>=2.1.3
-python-multipart~=0.0.9
+python-multipart~=0.0.22
 
 # ============================================
 # OpenManus Core Dependencies
@@ -52,19 +52,19 @@ baidusearch~=1.0.3
 duckduckgo_search~=7.5.3
 
 # Testing
-pytest~=8.3.5
+pytest~=9.0.3
 pytest-asyncio~=0.25.3
 
 # MCP Protocol
-mcp~=1.5.0
+mcp~=1.27.0
 httpx>=0.27.0
 tomli>=2.0.0
 
 # Optional: Web crawling (may need testing with older dependencies)
-requests~=2.32.3
-crawl4ai~=0.6.3
+requests~=2.33.1
+crawl4ai~=0.8.6
 huggingface-hub~=0.29.2
-setuptools~=75.8.0
+setuptools~=82.0.1
 
 # ============================================
 # BrowserGym Suite (Research - Test Compatibility)
